@@ -37,7 +37,7 @@ RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/lib
     && rm -rf /tmp/liboqs
 
 # cpanm, not cpan: cpan keeps the whole CPAN index in memory (about 500M) and gets killed on a small podman machine
-RUN cpanm Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign
+RUN cpanm Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign Crypt::Digest::Scrypt
 
 # Run tests
 RUN apk add --no-cache perl-test-mockmodule
