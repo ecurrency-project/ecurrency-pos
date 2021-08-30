@@ -36,7 +36,7 @@ RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/lib
     && ninja -C /tmp/liboqs/build install/strip \
     && rm -rf /tmp/liboqs
 
-RUN cpan -i Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign
+RUN cpan -i Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign Crypt::Digest::Scrypt
 
 # Run tests
 RUN apk add --no-cache perl-test-mockmodule
