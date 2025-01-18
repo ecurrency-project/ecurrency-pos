@@ -15,7 +15,7 @@ $config->{dbi} = "sqlite";
 # a child opens its own connection, and an in-memory database is not shared with it
 $config->{dsn} //= "DBI:SQLite::memory:";
 
-my $schema = "$Bin/../db/qbitcoin.sql";
+my $schema = "$Bin/../db/qecurrency.sql";
 
 sub create_database {
     local $/ = undef;
