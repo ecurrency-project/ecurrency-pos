@@ -124,7 +124,6 @@ sub verify_signature {
         or return 0;
     my $pub = $class->CRYPT_ECC_MODULE->new;
     $pub->import_key_raw($pubkey, $class->CURVE);
-    return 0 unless is_low_s($pub, $signature);
     return $pub->verify_hash($signature, $data);
 }
 
