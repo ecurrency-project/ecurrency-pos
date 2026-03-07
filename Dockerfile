@@ -18,12 +18,25 @@ RUN apk add --no-cache \
 
 RUN apk add --no-cache \
     perl-dev make clang build-base gmp-dev \
-    openssl-dev curl wget git pnpm
+    openssl-dev curl wget git pnpm \
+    cmake samurai linux-headers
 
-# pqclean does not build with alpine gcc due to musl; clang is ok
-RUN ln -s -f /usr/bin/clang /usr/bin/cc
+# Build and install liboqs from source (no apk package available)
+# Only Falcon-512 is used; the other algorithms are the ones the Crypt::Liboqs::Sign tests require
+# RUN ln -s -f /usr/bin/clang /usr/bin/cc
+RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs \
+    && cmake -GNinja -S /tmp/liboqs -B /tmp/liboqs/build \
+        -DBUILD_SHARED_LIBS=ON \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DOQS_BUILD_ONLY_LIB=ON \
+        -DOQS_MINIMAL_BUILD="SIG_falcon_512;SIG_falcon_1024;SIG_ml_dsa_44;SIG_ml_dsa_65;SIG_ml_dsa_87" \
+    && ninja -C /tmp/liboqs/build \
+    && ninja -C /tmp/liboqs/build install/strip \
+    && rm -rf /tmp/liboqs
 
-RUN cpan -i Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::PQClean::Sign
+RUN cpan -i Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign
 
 # Run tests
 RUN apk add --no-cache perl-test-mockmodule
@@ -53,6 +66,8 @@ RUN apk add --no-cache \
 
 COPY --from=builder /usr/local/lib/perl5 /usr/local/lib/perl5
 COPY --from=builder /usr/local/share/perl5 /usr/local/share/perl5
+# Only the soname file: a glob would copy each symlink as a full copy of the library
+COPY --from=builder /usr/local/lib/liboqs.so.10 /usr/local/lib/
 COPY --from=builder /qbitcoin /qbitcoin
 RUN { \
   echo "#! /bin/sh"; \

@@ -2,7 +2,7 @@ package QBitcoin::Crypto::PQ::Falcon512;
 use warnings;
 use strict;
 
-use Crypt::PQClean::Sign qw(falcon512_keypair falcon512_sign falcon512_verify);
+use Crypt::Liboqs::Sign qw(falcon512_keypair falcon512_sign falcon512_verify);
 use Crypt::PRNG qw(random_bytes);
 
 use constant PRIVATE_KEY_LENGTH => 1281;
