@@ -61,13 +61,6 @@ sub socket_set_blocking {
     return;
 }
 
-sub set_blocking {
-    my $self = shift;
-    my ($blocking) = @_;
-    socket_set_blocking($self->socket, $blocking) if $self->socket;
-    return;
-}
-
 sub host { $_[0]->peer->host }
 sub addr { $_[0]->{addr} // $_[0]->peer->ip } # binary packed ipv6
 sub type { PROTOCOL2NAME->{$_[0]->type_id} }
@@ -104,22 +97,25 @@ sub disconnect {
     return 0;
 }
 
-# Give the connection away to a forked child which will process the request and reply.
-# Close only our copy of the descriptor: shutdown() would act on the file description
-# shared with the child and break the connection the child is about to write to.
-sub detach {
+# What a snapshot worker (see QBitcoin::Fork) needs to know about this API client
+# to process its request
+sub relay_attrs {
     my $self = shift;
-    if ($self->socket) {
-        close($self->socket);
-        $self->socket = undef;
-        $self->socket_fileno = undef;
-    }
-    $self->state = STATE_DISCONNECTED;
-    $self->sendbuf = "";
-    $self->recvbuf = "";
-    $self->protocol = undef;
-    QBitcoin::ConnectionList->del($self);
-    return 0;
+    return { map { $_ => $self->{$_} } qw(type_id host ip addr port my_ip my_port my_addr) };
+}
+
+# Called in a snapshot worker: process the request the master has relayed for the client
+# described by relay_attrs(). The connection which stands for the client has no socket,
+# so the response is collected in its sendbuf; returns the response
+sub process_relayed {
+    my $class = shift;
+    my ($attr, $request) = @_;
+    my $self = $class->new(%$attr, state => STATE_CONNECTED, state_time => time(), direction => DIR_IN);
+    $self->recvbuf = $request;
+    $self->protocol->receive();
+    my $response = $self->sendbuf;
+    $self->disconnect();
+    return $response;
 }
 
 sub failed {

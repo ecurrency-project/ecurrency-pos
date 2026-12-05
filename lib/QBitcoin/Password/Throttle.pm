@@ -7,8 +7,8 @@ use strict;
 # is locked out its requests are rejected before the expensive PBKDF2 check,
 # so a password flood cannot saturate the node either. A failure detected in a
 # forked read-only request handler cannot update these counters directly (the
-# child works on a copy-on-write snapshot); it is reported to the master via
-# the child exit status instead, see QBitcoin::Fork.
+# child works on a copy-on-write snapshot); it is reported to the master with
+# the response instead, see QBitcoin::Fork.
 
 use Exporter qw(import);
 our @EXPORT_OK = qw(

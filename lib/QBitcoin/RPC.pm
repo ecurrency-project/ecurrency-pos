@@ -27,6 +27,7 @@ sub type_id() { PROTOCOL_RPC }
 sub timeout {
     my $self = shift;
     my $time = shift // time();
+    return RPC_TIMEOUT if $self->in_worker; # it is not the client who is slow
     my $timeout = RPC_TIMEOUT + $self->update_time - $time;
     if ($timeout < 0) {
         Infof("RPC client timeout");

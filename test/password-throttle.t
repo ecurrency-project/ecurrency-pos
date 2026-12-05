@@ -4,8 +4,8 @@ use strict;
 
 # Brute-force limit for the wallet password: exponential per-source lockout
 # (QBitcoin::Password::Throttle), the gates in RPC process_request,
-# cmd_setwalletpassword and REST check_access, and reporting a failure from a
-# forked read-only request handler to the master via the child exit status.
+# cmd_setwalletpassword and REST check_access. Reporting a failure from a forked
+# read-only request handler to the master is tested in snapshot-workers.t.
 
 use FindBin '$Bin';
 use lib ("$Bin/../lib", "$Bin/lib");
@@ -17,8 +17,7 @@ use HTTP::Response;
 use HTTP::Headers;
 use MIME::Base64 qw(encode_base64);
 use Cpanel::JSON::XS;
-use Time::HiRes ();
-use Socket qw(AF_UNIX SOCK_STREAM PF_UNSPEC AF_INET6 inet_pton);
+use Socket qw(AF_INET6 inet_pton);
 use QBitcoin::Test::ORM;
 use QBitcoin::Const;
 use QBitcoin::RPC::Const;
@@ -27,7 +26,6 @@ use QBitcoin::Password;
 use QBitcoin::Password::Throttle qw(throttle_key throttle_delay throttle_failure throttle_success);
 use QBitcoin::RPC;
 use QBitcoin::REST;
-use QBitcoin::Fork;
 
 $config->{regtest} = 1;
 
@@ -40,16 +38,13 @@ $throttle_mock->mock('_now', sub { $NOW });
 $throttle_mock->mock('Warningf', sub {}); # the failure log is not part of the contract
 
 # Minimal connection for the HTTP protocol handlers: the throttle needs only
-# the binary remote address (addr), the printable one (ip) for logging, and
-# the socket handling and type_id used by QBitcoin::Fork
+# the binary remote address (addr) and the printable one (ip) for logging
 {
     package TestConnection;
     use QBitcoin::Accessors qw(mk_accessors);
     mk_accessors(qw(ip addr port socket sendbuf type_id));
     sub new { my $class = shift; return bless { sendbuf => "", port => 12345, @_ }, $class }
-    sub detach { close($_[0]->{socket}) if $_[0]->{socket}; $_[0]->{socket} = undef }
     sub disconnect { close($_[0]->{socket}) if $_[0]->{socket}; $_[0]->{socket} = undef }
-    sub set_blocking {} # the test sockets are blocking anyway
 }
 
 sub v4_addr {
@@ -182,49 +177,5 @@ $NOW += 2;
 is($deny, undef, "the correct password is accepted after the lockout expires");
 is($rest->{auth_password}, "pass2", "and stashed for the handlers");
 is(throttle_delay($key_b), 0, "success resets the counter");
-
-# --- Failure in a forked read-only handler reaches the master via the exit status ---
-
-{
-    # The forked child must not touch the master's SQLite handle
-    my $orm_mock = Test::MockModule->new('QBitcoin::ORM');
-    $orm_mock->mock('db_pool_take', sub { undef });
-    $orm_mock->mock('reset_dbh_after_fork', sub { 0 });
-    $orm_mock->mock('disconnect_dbh', sub { 0 });
-
-    my $addr_c = v4_addr("10.0.0.3");
-    my $key_c  = throttle_key($addr_c);
-
-    my $run_child = sub {
-        my ($fail) = @_;
-        socketpair(my $child_sock, my $parent_sock, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
-            or die "socketpair: $!";
-        my $conn = TestConnection->new(ip => "10.0.0.3", addr => $addr_c, socket => $child_sock, type_id => PROTOCOL_REST);
-        my $spawned = QBitcoin::Fork->spawn($conn);
-        die "fork request handler unavailable" unless defined $spawned;
-        if ($spawned) {
-            # We are the forked child: report the failure the same way
-            # QBitcoin::HTTP::register_auth_failure does and exit as after a request
-            QBitcoin::Fork->auth_failure if $fail;
-            QBitcoin::Fork->finish($conn); # never returns
-        }
-        # Parent: spawn() detached our copy of the socket, EOF means the child closed its one
-        sysread($parent_sock, my $buf, 1);
-        close($parent_sock);
-    };
-
-    $run_child->(0); # a child with a successful password check reports nothing
-    $run_child->(1); # a child with a failed check exits with EXIT_AUTH_FAILURE
-
-    my $delay = 0;
-    for (1 .. 100) {
-        QBitcoin::Fork->reap;
-        last if $delay = throttle_delay($key_c);
-        Time::HiRes::sleep(0.05);
-    }
-    # Exactly one failure recorded: the clean child contributed nothing,
-    # the failing one was registered by reap() from its exit status
-    is($delay, 1, "a failure in a forked handler is recorded by the master on reap");
-}
 
 done_testing();

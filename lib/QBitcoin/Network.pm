@@ -232,6 +232,7 @@ sub main_loop {
     my @listen_rpc    = @{$class->bind_rpc_addr};
     my @listen_rest   = @{$class->bind_rest_addr};
     QBitcoin::Fork->register_listen_socket(@listen_socket, @listen_rpc, @listen_rest);
+    QBitcoin::Fork->state_signature(\&state_signature);
 
     set_pinned_peers();
 
@@ -324,6 +325,10 @@ sub main_loop {
             vec($win, $connection->socket_fileno, 1) = 1 if length($connection->sendbuf) || $connection->state == STATE_CONNECTING;
         }
 
+        # The sockets of the snapshot workers processing read-only RPC/REST requests
+        my $worker_timeout = QBitcoin::Fork->prepare_select(\$rin, \$win);
+        $timeout = $worker_timeout if defined($worker_timeout) && $timeout > $worker_timeout;
+
         $ein = $rin | $win;
         my $nfound = select($rin, $win, $ein, $timeout);
         last if $sig_killed;
@@ -333,10 +338,11 @@ sub main_loop {
             last;
         }
         my $time = time();
-        # Reap finished request handlers right after select(), before accepting new
-        # connections: their connections are detached from the connection list, and
-        # the RPC/REST limits below count them via forked_requests() until reaped
+        # Reap the exited children first: a retired request handler returns its database
+        # connection to the pool, and a new one may be needed already in this pass
         QBitcoin::Fork->reap();
+        # Responses of the request handlers, before any new request is given to them
+        QBitcoin::Fork->process_io($rin, $win);
 
         foreach my $listen_socket (grep { vec($rin, fileno($_), 1) == 1 } @listen_socket) {
             my $peerinfo = accept_connection($listen_socket, my $new_socket)
@@ -395,10 +401,7 @@ sub main_loop {
                 or next;
             my ($remote_port, $peer_addr) = sockaddr_to_ip_port($peerinfo);
             my $peer_ip = ip_str($peer_addr);
-            # Requests handed to forked children are detached from the connection list
-            # but each still occupies a client connection, count them too
-            my $rpc_connections = QBitcoin::Fork->forked_requests(PROTOCOL_RPC);
-            $rpc_connections += grep { $_->type_id == PROTOCOL_RPC } QBitcoin::ConnectionList->list();
+            my $rpc_connections = grep { $_->type_id == PROTOCOL_RPC } QBitcoin::ConnectionList->list();
             if ($rpc_connections >= ($config->{max_rpc_connections} // MAX_RPC_CONNECTIONS)) {
                 Warningf("Too many RPC connections (%u), reject from %s", $rpc_connections, $peer_ip);
                 close($new_socket);
@@ -430,10 +433,7 @@ sub main_loop {
                 or next;
             my ($remote_port, $peer_addr) = sockaddr_to_ip_port($peerinfo);
             my $peer_ip = ip_str($peer_addr);
-            # Requests handed to forked children are detached from the connection list
-            # but each still occupies a client connection, count them too
-            my $rest_connections = QBitcoin::Fork->forked_requests(PROTOCOL_REST);
-            $rest_connections += grep { $_->type_id == PROTOCOL_REST } QBitcoin::ConnectionList->list();
+            my $rest_connections = grep { $_->type_id == PROTOCOL_REST } QBitcoin::ConnectionList->list();
             if ($rest_connections >= ($config->{max_rest_connections} // MAX_REST_CONNECTIONS)) {
                 Warningf("Too many REST connections (%u), reject from %s", $rest_connections, $peer_ip);
                 close($new_socket);
@@ -586,9 +586,29 @@ sub main_loop {
             }
         }
     }
+    QBitcoin::Fork->close_workers();
     # Do not let global destruction disconnect a pooled connection which a forked child is still using
     QBitcoin::Fork->close_db_pool();
     return 0;
+}
+
+# The state the read-only RPC/REST requests are answered from: a snapshot worker (see
+# QBitcoin::Fork) serves requests only while this is the same as it was at its fork.
+# The best branch covers a new block and a reorganization. The stored height is not a
+# part of the best branch but is no less important: Block->store() moves a block from
+# the memory to the database, and a worker which still has it in its memory would count
+# it twice. The mempool is deliberately not here: a transaction received from a peer
+# a moment later is not different from one which is not in the snapshot yet, and the
+# age limit of a snapshot bounds this delay; a transaction sent by our own client
+# is another matter, see QBitcoin::HTTP::receive
+sub state_signature {
+    my $best_block = QBitcoin::Block->best_block;
+    return join(":",
+        $best_block ? unpack("H*", $best_block->hash) : "",
+        QBitcoin::Block->max_db_height,
+        blockchain_synced() ? 1 : 0,
+        mempool_synced() ? 1 : 0,
+    );
 }
 
 # accept() on a listening socket reported readable by select(). Returns the packed peer

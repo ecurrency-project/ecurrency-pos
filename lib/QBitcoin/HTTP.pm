@@ -26,6 +26,7 @@ use constant ATTR => qw(
     update_time
     connection
     id
+    in_worker
 );
 
 mk_accessors(ATTR);
@@ -47,21 +48,31 @@ sub new {
 
 sub receive {
     my $self = shift;
+    if ($self->in_worker) {
+        # The request is being processed, there is nothing more for the client to say
+        $self->connection->recvbuf = "";
+        return 0;
+    }
     $self->update_time = time();
     $self->connection->recvbuf =~ /\n\r?\n/s
         or return 0;
     my $http_request = HTTP::Request->parse($self->connection->recvbuf);
     my $length = $http_request->headers->content_length;
     return 0 if defined($length) && length($http_request->content) < $length;
+    my $request = $self->connection->recvbuf;
     $self->connection->recvbuf = "";
     if ($self->request_is_read_only($http_request)) {
-        my $child = QBitcoin::Fork->spawn($self->connection);
-        if (defined($child) && !$child) {
-            # Parent: the connection is detached, the forked child processes the request
+        if (QBitcoin::Fork->dispatch($self->connection, $request)) {
+            # A snapshot worker processes the request, see relayed_response()
+            $self->in_worker = 1;
             return 0;
         }
-        # $child is true: we are the forked child, process the request as usual and exit in finish()
-        # $child is undef: fork disabled or unavailable, process the request inline
+        # We are the worker, or there is no worker for the request (fork is disabled
+        # or unavailable, all the workers are busy): process the request here
+    }
+    else {
+        # Whatever the request changes, the snapshots of the workers do not have it
+        QBitcoin::Fork->state_changed;
     }
     my $res = eval { $self->process_request($http_request) };
     if ($@) {
@@ -72,6 +83,9 @@ sub receive {
             die "$error\n";
         }
         Errf("process_http exception: %s", $error);
+        # A worker does not serve the next request after an exception, the cause
+        # may be its database connection
+        QBitcoin::Fork->request_failed if QBitcoin::Fork->is_child;
         $self->response_error("Internal error", ERR_INTERNAL_ERROR);
         $res = -1;
     }
@@ -79,26 +93,45 @@ sub receive {
         Critf("Database connection is broken, exiting: %s", $db_error);
         die "$db_error\n";
     }
-    QBitcoin::Fork->finish($self->connection) if QBitcoin::Fork->is_child;
     return $res;
 }
 
 # Requests which do not modify in-memory or database state may be processed
-# in a forked child in parallel with the main loop; see QBitcoin::Fork.
+# by a forked snapshot worker in parallel with the main loop; see QBitcoin::Fork.
 # Overridden in QBitcoin::REST and QBitcoin::RPC.
 sub request_is_read_only { 0 }
 
+# The response of the snapshot worker to the request of this client
+sub relayed_response {
+    my $self = shift;
+    my ($response) = @_;
+    $self->in_worker = 0;
+    $self->update_time = time(); # the time to take the response is counted from now
+    length($response)
+        or return $self->connection->disconnect();
+    return $self->send($response);
+}
+
+# The snapshot worker has died while it was processing the request of this client
+sub relay_failed {
+    my $self = shift;
+    $self->in_worker = 0;
+    $self->update_time = time();
+    return $self->response_error("Internal error", ERR_INTERNAL_ERROR);
+}
+
 # Brute-force limit for the wallet password, keyed by the remote address:
 # seconds until the next attempt from this client is allowed, 0 if not locked
-# out. Works in a forked child too, on the state inherited from the master
+# out. Works in a snapshot worker too, on the state inherited from the master:
+# a failure makes the snapshots stale, see QBitcoin::Fork
 sub auth_throttle_delay {
     my $self = shift;
     return throttle_delay(throttle_key($self->connection->addr));
 }
 
-# Record a failed wallet-password attempt. A forked child cannot update the
-# master's counters directly, so it flags the failure to be reported via its
-# exit status and recorded by the master in QBitcoin::Fork::reap
+# Record a failed wallet-password attempt. A snapshot worker cannot update the
+# master's counters directly, so it flags the failure to be reported with the
+# response and recorded by the master, see QBitcoin::Fork
 sub register_auth_failure {
     my $self = shift;
     if (QBitcoin::Fork->is_child) {
@@ -110,7 +143,7 @@ sub register_auth_failure {
 }
 
 # Reset the failure history after a successful password check. No-op in a
-# forked child (the master would never see the change); a stale counter is
+# snapshot worker (the master would never see the change); a stale counter is
 # harmless and expires by itself
 sub register_auth_success {
     my $self = shift;
@@ -124,7 +157,7 @@ sub send {
     if ($self->connection->sendbuf eq '' && $self->connection->socket) {
         # Non-blocking socket in the main process: the part which does not fit into the
         # kernel buffer at once is kept in sendbuf and sent from the main loop.
-        # In a forked child the socket is blocking and the whole response is written here
+        # In a snapshot worker there is no socket, the response is collected in sendbuf
         my $n = syswrite($self->connection->socket, $data);
         if (!defined($n)) {
             if ($! != EAGAIN && $! != EWOULDBLOCK) {
