@@ -284,7 +284,8 @@ sub db_pool_returned {
         _disconnect($entry->{dbh});
         return;
     }
-    $entry->{checked} = 0; # validate before lending it to the next child
+    # No ping here: a connection which came back is no more suspect than the ones which
+    # stayed in the pool, and it is checked by the same keep-alive rule as they are
     push @DB_POOL, $entry if _pool_check($entry, time());
     return;
 }

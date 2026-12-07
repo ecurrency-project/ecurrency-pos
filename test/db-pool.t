@@ -27,7 +27,7 @@ $dsn
     or plan skip_all => "No mysql server available";
 $config->{dsn} = $dsn;
 
-plan tests => 30;
+plan tests => 33;
 
 sub pool_idle {
     return (QBitcoin::ORM::db_pool_stats())[0];
@@ -135,6 +135,20 @@ is(pool_wanted(), 2, "the pool needs one connection more");
 QBitcoin::ORM::db_pool_returned($fake_pid, 0);
 QBitcoin::ORM::db_pool_maintain(2);
 is(pool_idle(), 2, "the second connection is pre-opened");
+
+# A connection which came back from a child is checked by the same keep-alive rule
+# as the idle ones, not on each return
+$lent = QBitcoin::ORM::db_pool_take();
+QBitcoin::ORM::db_pool_loaned($lent, $fake_pid);
+my $checked = $lent->{checked} = time() - 30;
+QBitcoin::ORM::db_pool_returned($fake_pid, 0);
+is($lent->{checked}, $checked, "a returned connection is not pinged before the keep-alive interval");
+$lent = QBitcoin::ORM::db_pool_take();
+QBitcoin::ORM::db_pool_loaned($lent, $fake_pid);
+$lent->{checked} = time() - QBitcoin::ORM::DB_POOL_PING_INTERVAL() - 1;
+QBitcoin::ORM::db_pool_returned($fake_pid, 0);
+cmp_ok($lent->{checked}, ">=", time() - 5, "and is pinged after it");
+is(pool_idle(), 2, "both connections are in the pool again");
 
 # The server has closed all the pooled connections (restart, KILL, wait_timeout):
 # the master notices it on the next keep-alive and reopens the whole pool
