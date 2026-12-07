@@ -190,7 +190,15 @@ Time::HiRes::sleep(0.35);
 ($rin, $win) = ("", "");
 is(QBitcoin::Fork->prepare_select(\$rin, \$win), undef, "no wake up needed after that");
 is(scalar(QBitcoin::Fork->workers), 0, "an old snapshot is retired without any request");
-ok(wait_exit($pid4), "its worker has exited");
+ok(kill(0, $pid4), "its worker is not reaped yet");
+my $select_start = Time::HiRes::time();
+my $nfound = select($rin, undef, undef, 5);
+ok($nfound > 0 && Time::HiRes::time() - $select_start < 2, "the exit of the retired worker wakes up select()");
+QBitcoin::Fork->process_io($rin, $win);
+ok(!kill(0, $pid4), "and it is reaped at once, without reap()");
+($rin, $win) = ("", "");
+QBitcoin::Fork->prepare_select(\$rin, \$win);
+is($rin, "", "nothing to wait for after that");
 my $pid5 = rpc("ping")->{result}->{pid};
 ok($pid5 != $pid4 && $pid5 != $$, "new worker after the snapshot expired");
 $config->{snapshot_max_age} = 60;
@@ -261,6 +269,6 @@ delete $config->{fork_requests};
 
 my @pids = QBitcoin::Fork->workers;
 QBitcoin::Fork->close_workers();
-ok(@pids && wait_exit(@pids), "the workers exit when the master closes them");
+ok(@pids && !grep({ kill(0, $_) } @pids), "the idle workers have exited and are reaped when the master has closed them");
 
 done_testing();

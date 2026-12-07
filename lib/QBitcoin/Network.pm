@@ -338,10 +338,11 @@ sub main_loop {
             last;
         }
         my $time = time();
-        # Reap the exited children first: a retired request handler returns its database
-        # connection to the pool, and a new one may be needed already in this pass
+        # Reap the exited children whose exit is not reported by a socket
         QBitcoin::Fork->reap();
-        # Responses of the request handlers, before any new request is given to them
+        # Responses of the request handlers, before any new request is given to them.
+        # A retired handler is reaped here as soon as it exits and returns its database
+        # connection to the pool: a new one may be needed already in this pass
         QBitcoin::Fork->process_io($rin, $win);
 
         foreach my $listen_socket (grep { vec($rin, fileno($_), 1) == 1 } @listen_socket) {

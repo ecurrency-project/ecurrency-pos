@@ -13,13 +13,15 @@ use strict;
 # a snapshot worker which serves requests one by one for as long as its snapshot is
 # the current state of the master, see state_signature(). The master keeps the client
 # connection and relays the request to the worker and the response back over a socket
-# pair; closing the master's end of the pair is how a worker is retired: an idle one
-# gets EOF at once, a busy one after it has sent its response.
+# pair. The master retires a worker by shutting down its end of the pair for writing:
+# an idle worker gets EOF at once, a busy one after it has sent its response. Then the
+# worker exits, which closes the other end, and this EOF is how the master learns of
+# the exit: a socket in the select() set wakes up the main loop, a SIGCHLD does not.
 # Requests that modify in-memory or database state are never relayed and are
 # processed in the main process.
 
 use POSIX qw(WNOHANG :errno_h);
-use Socket qw(AF_UNIX SOCK_STREAM);
+use Socket qw(AF_UNIX SOCK_STREAM SHUT_WR);
 use IO::Handle;
 use Storable qw(freeze thaw);
 use Scalar::Util qw(weaken);
@@ -53,6 +55,8 @@ my @LISTEN_SOCKETS;
 # processes a request, { busy, client, key, ip }: the connection waiting for the response,
 # the throttle key and printable address for recording a failed wallet-password check
 my %WORKERS;
+# pid => worker which was told to exit and has not closed its end of the socket pair yet
+my %RETIRED;
 my %WORKER_CALLBACKS; # pid => function to call when the child has exited, for any child of ours
 my $IS_CHILD = 0;
 my $AUTH_FAILURE = 0;
@@ -210,10 +214,9 @@ sub _start_worker {
 sub _close_inherited {
     close($_) foreach @LISTEN_SOCKETS;
     close($_->socket) foreach grep { $_->socket } QBitcoin::ConnectionList->list;
-    # The master's ends of the other workers' socket pairs: while we hold a copy
-    # such a worker does not get EOF when the master retires it
-    close($_->{sock}) foreach values %WORKERS;
-    %WORKERS = ();
+    # The master's ends of the other workers' socket pairs
+    close($_->{sock}) foreach values(%WORKERS), values(%RETIRED);
+    %WORKERS = %RETIRED = ();
     return;
 }
 
@@ -342,12 +345,55 @@ sub _worker_failed {
     return;
 }
 
-# Closing our end of the socket pair retires the worker; it is still our child
-# and is reaped as any other one, then its database connection returns to the pool
+# Retire the worker: it gets EOF instead of the next request and exits. Our end of the
+# socket pair stays open for reading until the worker closes its one, see _read_retired().
+# shutdown() fails only if the worker is gone already, then EOF is there as well
 sub _forget {
     my ($worker) = @_;
-    close($worker->{sock});
+    shutdown($worker->{sock}, SHUT_WR);
     delete $WORKERS{$worker->{pid}};
+    delete $worker->{client};
+    $worker->{wbuf} = "";
+    $RETIRED{$worker->{pid}} = $worker;
+    return;
+}
+
+# Whatever a retired worker still sends is a response nobody waits for. EOF means it has
+# exited: reap it right now, so its database connection is back in the pool before the
+# next worker needs one
+sub _read_retired {
+    my ($worker) = @_;
+    my $n = sysread($worker->{sock}, my $unused, READ_CHUNK_SIZE);
+    if (!defined $n) {
+        return if $! == EAGAIN || $! == EWOULDBLOCK || $! == EINTR;
+        Warningf("Error read from retired request handler %u: %s", $worker->{pid}, $!);
+    }
+    return if $n;
+    close($worker->{sock});
+    delete $RETIRED{$worker->{pid}};
+    # After an error the state of the worker is unknown, leave it to reap()
+    _wait_exited($worker->{pid}) if defined $n;
+    return;
+}
+
+# The child has closed its end of the socket pair, and it does that only by exit.
+# The kernel closes the descriptors of a process a moment before the process can be
+# reaped, so waitpid() must wait here: WNOHANG often finds nothing yet
+sub _wait_exited {
+    my ($pid) = @_;
+    $WORKER_CALLBACKS{$pid}
+        or return; # reap() was faster
+    my $res;
+    do { $res = waitpid($pid, 0) } while $res == -1 && $! == EINTR;
+    _exited($pid, $?) if $res == $pid;
+    return;
+}
+
+sub _exited {
+    my ($pid, $status) = @_;
+    if (my $callback = delete $WORKER_CALLBACKS{$pid}) {
+        $callback->($pid, $status);
+    }
     return;
 }
 
@@ -387,6 +433,7 @@ sub prepare_select {
         vec($$rin, $worker->{fileno}, 1) = 1;
         vec($$win, $worker->{fileno}, 1) = 1 if length($worker->{wbuf});
     }
+    vec($$rin, $_->{fileno}, 1) = 1 foreach values %RETIRED;
     return $timeout;
 }
 
@@ -403,6 +450,10 @@ sub process_io {
         }
         _read($worker) if vec($rin, $worker->{fileno}, 1) == 1;
     }
+    # After the live ones: a worker found dead above is reaped in the same pass
+    foreach my $worker (values %RETIRED) {
+        _read_retired($worker) if vec($rin, $worker->{fileno}, 1) == 1;
+    }
     return;
 }
 
@@ -414,18 +465,25 @@ sub workers {
 # Called on shutdown: the clients waiting for a response do not get it
 sub close_workers {
     my $class = shift;
-    my @idle = map { $_->{pid} } grep { !$_->{busy} } values %WORKERS;
+    my %busy = map { $_->{pid} => 1 } grep { $_->{busy} } values %WORKERS;
     _forget($_) foreach values %WORKERS;
     # An idle worker exits at once. Wait for it: then its database connection is back
     # in the pool and is closed there properly, otherwise the server logs an aborted
     # connection on each restart of the node. A busy worker is not waited for
     my $deadline = Time::HiRes::time() + SHUTDOWN_WAIT;
-    while (1) {
-        $class->reap();
-        last unless grep { $WORKER_CALLBACKS{$_} } @idle;
-        last if Time::HiRes::time() >= $deadline;
-        Time::HiRes::sleep(0.01);
+    while (my @idle = grep { !$busy{$_->{pid}} } values %RETIRED) {
+        my $left = $deadline - Time::HiRes::time();
+        last if $left <= 0;
+        my $rin = "";
+        vec($rin, $_->{fileno}, 1) = 1 foreach @idle;
+        my $nfound = select($rin, undef, undef, $left);
+        next if $nfound == -1 && $!{EINTR};
+        last if $nfound <= 0;
+        _read_retired($_) foreach grep { vec($rin, $_->{fileno}, 1) == 1 } @idle;
     }
+    # Those which are left get an error on write of the response and exit then
+    close($_->{sock}) foreach values %RETIRED;
+    %RETIRED = ();
     return;
 }
 
@@ -443,14 +501,12 @@ sub worker_child_init {
 }
 
 # Called periodically from the main loop; no global SIGCHLD handler to avoid
-# surprising EINTR and waitpid interference elsewhere
+# surprising EINTR and waitpid interference elsewhere. A retired request handler
+# does not wait for this call, see _read_retired()
 sub reap {
     my $class = shift;
     while ((my $pid = waitpid(-1, WNOHANG)) > 0) {
-        my $status = $?;
-        if (my $callback = delete $WORKER_CALLBACKS{$pid}) {
-            $callback->($pid, $status);
-        }
+        _exited($pid, $?);
     }
 }
 
