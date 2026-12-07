@@ -238,6 +238,7 @@ sub main_loop {
 
     my ($rin, $win, $ein);
     my $sig_killed;
+    my $timeout_at; # moment of the nearest connection timeout, as of the last pass over the connections
     $SIG{TERM} = $SIG{INT} = sub { $sig_killed = 1 };
 
     while () {
@@ -330,6 +331,8 @@ sub main_loop {
         $timeout = $worker_timeout if defined($worker_timeout) && $timeout > $worker_timeout;
 
         $ein = $rin | $win;
+        # Wake up to close a silent connection when its time is over, not when something else happens
+        $timeout = min($timeout, $timeout_at - Time::HiRes::time()) if defined($timeout_at);
         my $nfound = select($rin, $win, $ein, $timeout);
         last if $sig_killed;
         if ($nfound == -1) {
@@ -462,6 +465,7 @@ sub main_loop {
             }
         }
 
+        undef $timeout_at;
         foreach my $connection (@connections) {
             my $was_traffic;
             defined $connection->socket_fileno
@@ -577,7 +581,8 @@ sub main_loop {
             if ($connection->protocol->can('timeout')) {
                 my $peer_timeout = $connection->protocol->timeout($time);
                 if ($peer_timeout) {
-                    $timeout = $peer_timeout if $timeout > $peer_timeout;
+                    # The moment, not the remaining time: it is used on the next pass, before its select()
+                    $timeout_at = $time + $peer_timeout if !defined($timeout_at) || $timeout_at > $time + $peer_timeout;
                 }
                 else {
                     Noticef("%s peer %s timeout", $connection->type, $connection->ip);
