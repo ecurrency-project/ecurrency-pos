@@ -113,6 +113,10 @@ ok(!rpc('gettxspendingprevout'),                                  "missing param
 ok(!rpc('gettxspendingprevout', []),                              "empty list rejected");
 ok(!rpc('gettxspendingprevout', [ { txid => $b } ]),              "missing vout rejected");
 ok(!rpc('gettxspendingprevout', [ { txid => "xx", vout => 0 } ]), "bad txid rejected");
+ok(!rpc('gettxspendingprevout', [ "x" ]),                         "input which is a string rejected");
+ok(!rpc('gettxspendingprevout', [ [ $b, 0 ] ]),                   "input which is an array rejected");
+ok(!rpc('gettxspendingprevout', [ undef ]),                       "null input rejected");
+ok(!rpc('gettxspendingprevout', '[1]'),                           "input which is a number in a json string rejected");
 
 # --- REST ---
 
