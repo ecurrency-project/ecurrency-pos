@@ -126,6 +126,16 @@ foreach my $type (@SIGHASH) {
     }
     my ($token1, $token2) = map { tx(\@in, \@out, tx_type => TX_TYPE_TOKENS, token_hash => $_ x 32) } "a", "b";
     ok($token1->sign_hash(1, $SIGHASH{$type}) ne $token2->sign_hash(1, $SIGHASH{$type}), "$type: signs the token hash");
+    # The inputs of a clawback which are spent without their scripts have no signatures of their own: anyone
+    # could add such an input to a clawback which is not signed as a whole, so there is no hash of it either
+    my ($clawback1, $clawback2) = map { tx(\@in, \@out, tx_type => TX_TYPE_TOKENS_CLAWBACK, token_hash => $_ x 32) } "a", "b";
+    if ($type eq "ALL") {
+        ok($clawback1->sign_hash(1, $SIGHASH{$type}) ne $clawback2->sign_hash(1, $SIGHASH{$type}), "$type: signs the token hash of a clawback");
+        ok($clawback1->sign_hash(1, $SIGHASH{$type}) ne $token1->sign_hash(1, $SIGHASH{$type}), "$type: a signature of a tokens transaction does not fit a clawback");
+    }
+    else {
+        is($clawback1->sign_hash(1, $SIGHASH{$type}), undef, "$type: no sign hash of a clawback");
+    }
 }
 {
     # The hash without SIGHASH_ANYONECANPAY and SIGHASH_SINGLE is one for all the inputs, it is cached this way.

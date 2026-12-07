@@ -122,7 +122,7 @@ sub load {
     my $class = shift;
     my (@in) = @_;
     # TODO: move this to QBitcoin::ORM
-    my $sql = "SELECT value, num, tx_in.hash AS tx_in, tx_out.hash AS tx_out, CASE WHEN tx_in.tx_type = " . TX_TYPE_TOKENS . " THEN IFNULL(tx_token.hash, tx_in.hash) ELSE NULL END as token_hash, siglist, s.hash as scripthash, s.script as redeem_script, data";
+    my $sql = "SELECT value, num, tx_in.hash AS tx_in, tx_out.hash AS tx_out, CASE WHEN tx_in.tx_type IN (" . join(",", @{&TOKENS_TX_TYPES}) . ") THEN IFNULL(tx_token.hash, tx_in.hash) ELSE NULL END as token_hash, siglist, s.hash as scripthash, s.script as redeem_script, data";
     $sql .= " FROM `" . $class->TABLE . "` AS t JOIN `" . QBitcoin::RedeemScript->TABLE . "` AS s ON (t.scripthash = s.id)";
     $sql .= " JOIN `" . TRANSACTION_TABLE . "` AS tx_in ON (tx_in.id = t.tx_in)";
     $sql .= " LEFT JOIN `" . TRANSACTION_TABLE . "` AS tx_out ON (tx_out.id = t.tx_out)";
@@ -203,7 +203,7 @@ sub load_stored_inputs {
     my $class = shift;
     my ($tx_id, $tx_hash) = @_;
     # TODO: move this to QBitcoin::ORM
-    my $sql = "SELECT value, num, tx_in.hash AS tx_in, siglist, CASE WHEN tx_in.tx_type = " . TX_TYPE_TOKENS . " THEN IFNULL(tx_token.hash, tx_in.hash) ELSE NULL END as token_hash, s.hash as scripthash, s.script as redeem_script, data";
+    my $sql = "SELECT value, num, tx_in.hash AS tx_in, siglist, CASE WHEN tx_in.tx_type IN (" . join(",", @{&TOKENS_TX_TYPES}) . ") THEN IFNULL(tx_token.hash, tx_in.hash) ELSE NULL END as token_hash, s.hash as scripthash, s.script as redeem_script, data";
     $sql .= " FROM `" . $class->TABLE . "` AS t JOIN `" . QBitcoin::RedeemScript->TABLE . "` AS s ON (t.scripthash = s.id)";
     $sql .= " JOIN `" . TRANSACTION_TABLE . "` AS tx_in ON (tx_in.id = t.tx_in)";
     $sql .= " LEFT JOIN `" . TRANSACTION_TABLE . "` AS tx_token ON (tx_token.id = tx_in.token_id)";
@@ -278,18 +278,18 @@ sub pre_load {
     # TODO: move this to QBitcoin::ORM
     my $sql = "SELECT value, num, tx_in.hash AS tx_in, s.hash as scripthash, s.script as redeem_script, data";
     $sql .= ", tx_out.hash AS tx_out" if $attr->{tx_out};
-    $sql .= ", IFNULL(tx_token.hash, tx_in.hash) AS token_hash" if $attr->{tx_type} == TX_TYPE_TOKENS;
+    $sql .= ", IFNULL(tx_token.hash, tx_in.hash) AS token_hash" if is_tokens_type($attr->{tx_type});
     $sql .= " FROM `" . $class->TABLE . "` AS t JOIN `" . QBitcoin::RedeemScript->TABLE . "` s ON (t.scripthash = s.id)";
     $sql .= " JOIN `" . TRANSACTION_TABLE . "` AS tx_in ON (tx_in.id = t.tx_in)";
     $sql .= " LEFT JOIN `" . TRANSACTION_TABLE . "` AS tx_out ON (tx_out.id = t.tx_out)" if $attr->{tx_out};
-    $sql .= " LEFT JOIN `" . TRANSACTION_TABLE . "` AS tx_token ON (tx_token.id = tx_in.token_id)" if $attr->{tx_type} == TX_TYPE_TOKENS;
+    $sql .= " LEFT JOIN `" . TRANSACTION_TABLE . "` AS tx_token ON (tx_token.id = tx_in.token_id)" if is_tokens_type($attr->{tx_type});
     $sql .= " WHERE tx_in.id = ? AND num = ?";
     DEBUG_ORM && Debugf("sql: [%s] values [%u,%u]", $sql, $attr->{tx_in}, $attr->{num});
     my $hash = dbh->selectrow_hashref($sql, undef, $attr->{tx_in}, $attr->{num});
     if ($hash) {
         $attr->{tx_in}         = $hash->{tx_in};
         $attr->{tx_out}        = $hash->{tx_out} if $attr->{tx_out};
-        $attr->{token_hash}    = $hash->{token_hash} if $attr->{tx_type} == TX_TYPE_TOKENS;
+        $attr->{token_hash}    = $hash->{token_hash} if is_tokens_type($attr->{tx_type});
         $attr->{scripthash}    = $hash->{scripthash};
         $attr->{redeem_script} = $hash->{redeem_script};
         $attr->{data}          = $hash->{data};

@@ -128,6 +128,8 @@ use constant TX_TYPES_CONST => {
     TX_TYPE_COINBASE => 3,
     TX_TYPE_TOKENS   => 4,
     TX_TYPE_SLASHING => 5,
+    # 6..8 are the types of the qbitcoin branch (burn, downgrade, upgrade stop)
+    TX_TYPE_TOKENS_CLAWBACK => 9, # tokens transaction which spends token outputs without their scripts
 };
 
 use constant CRYPT_ALGO => {
@@ -163,9 +165,13 @@ use constant TOKEN_TXO_TYPES => {
 
 use constant TOKEN_PERMISSION_BITS => {
     TOKEN_PERMISSION_MINT => 1,
+    TOKEN_PERMISSION_CLAWBACK => 2, # spend any transfer output of the token, see TX_TYPE_TOKENS_CLAWBACK
 };
 
 use constant TOKEN_DEFAULT_DECIMALS => 6;
+
+# The types of the transactions which carry tokens: they have a token hash and their outputs have token data
+use constant TOKENS_TX_TYPES => [ @{&TX_TYPES_CONST}{qw(TX_TYPE_TOKENS TX_TYPE_TOKENS_CLAWBACK)} ];
 
 # use constant TX_TYPES_NAMES  => [ "unknown", "standard", "stake", "coinbase", "tokens" ];
 use constant TX_NAME_BY_TYPE => { reverse %{&TX_TYPES_CONST} };
@@ -192,6 +198,11 @@ sub timeslot($) {
     $time - $time % BLOCK_INTERVAL;
 }
 
+sub is_tokens_type($) {
+    my ($tx_type) = @_;
+    return scalar grep { $_ == $tx_type } @{&TOKENS_TX_TYPES};
+}
+
 use Exporter qw(import);
 our @EXPORT = (
     keys %{&QBITCOIN_CONST},
@@ -210,7 +221,8 @@ our @EXPORT = (
     'CRYPT_ALGO_BY_NAME',
     'CRYPT_ALGO_POSTQUANTUM',
     'TOKEN_DEFAULT_DECIMALS',
+    'TOKENS_TX_TYPES',
 );
-push @EXPORT, qw(timeslot);
+push @EXPORT, qw(timeslot is_tokens_type);
 
 1;

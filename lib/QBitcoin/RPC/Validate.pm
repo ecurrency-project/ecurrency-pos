@@ -32,6 +32,7 @@ my %SPEC = (
     token_id       => qr/^[0-9a-f]{64}\z/,
     verbose        => \&validate_boolean,
     replace        => \&validate_boolean,
+    clawback       => \&validate_boolean,
     address        => \&validate_address,
     inputs         => \&validate_inputs,
     outputs        => \&validate_outputs,
@@ -200,7 +201,7 @@ sub validate_outputs {
                 elsif (ref($out->{$key}) eq "ARRAY") {
                     foreach my $perm (@{ $out->{$key} }) {
                         ref($perm) eq "" or return 0;
-                        $perm =~ /^(?:mint)\z/ or return 0;
+                        $perm =~ /^(?:mint|clawback)\z/ or return 0;
                     }
                 }
                 else {

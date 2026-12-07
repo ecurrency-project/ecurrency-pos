@@ -109,6 +109,14 @@ sub token_info {
     return $self->{token_info} //= $self->_load_token_info;
 }
 
+# An input of a clawback transaction without signatures is a clawed back output: it is spent
+# without its script and is serialized without it. An input with signatures is an ordinary one.
+sub is_clawback_input {
+    my $self = shift;
+    my ($in) = @_;
+    return $self->is_clawback && !@{$in->{siglist} // []};
+}
+
 sub validate_tokens_tx {
     my $self = shift;
 
@@ -157,6 +165,10 @@ sub validate_tokens_tx {
             return -1;
         }
     }
+    if ($self->is_clawback and my $error = $self->clawback_error) {
+        Warningf("Incorrect clawback transaction %s of token %s: %s", $self->hash_str, $self->token_hash_str, $error);
+        return -1;
+    }
     my $out_value = 0;
     foreach my $out (grep { length($_->data // "") } @{$self->out}) {
         my $txo_type = substr($out->data, 0, 1);
@@ -196,6 +208,53 @@ sub validate_tokens_tx {
         return -1;
     }
     return 0;
+}
+
+# TX_TYPE_TOKENS_CLAWBACK: a tokens transaction which spends transfer outputs of its token without their
+# scripts, by the clawback permission of the token. The permission is an input as the mint permission is:
+# it is spent by its script, and its signatures sign the whole transaction (see sign_hash).
+# A token has this permission only if it is created with it (a transaction can not gain a permission),
+# so the outputs of the tokens created without it are never spent this way.
+# A clawed back output may have a value in the base currency, and this value is not of the token:
+# the transaction returns it to the same scripthash. Any output to the scripthash returns the value,
+# so a part of the tokens may stay there with it in one output.
+# Returns the reason the transaction is not a valid clawback, undef if it is valid.
+sub clawback_error {
+    my $self = shift;
+
+    length($self->token_hash // "") == 32
+        or return "no token";
+    my $permissions = 0;
+    my %value; # by scripthash
+    foreach my $in (@{$self->in}) {
+        my $txo = $in->{txo};
+        my $own_token = ($txo->token_hash // "") eq $self->token_hash;
+        if (!$self->is_clawback_input($in)) {
+            # The permissions are of the inputs spent by their scripts: a permission output is never clawed back
+            if ($own_token && length($txo->data // "") >= 2 && substr($txo->data, 0, 1) eq TOKEN_TXO_TYPE_PERMISSIONS) {
+                $permissions |= unpack("C", substr($txo->data, 1, 1));
+            }
+            next;
+        }
+        # Only the tokens are clawed back: not a permission, not an output of another token or without tokens
+        # (each output of a tokens transaction has its token hash, with token data or not)
+        if (!$own_token || !$txo->is_token_transfer || unpack("Q<", substr($txo->data, 1, 8)) == 0) {
+            return sprintf("input %s:%u is not a transfer of the token", $txo->tx_in_str, $txo->num);
+        }
+        $value{$txo->scripthash} //= 0;
+        $value{$txo->scripthash} += $txo->value;
+    }
+    $permissions & TOKEN_PERMISSION_CLAWBACK
+        or return "no clawback permission";
+    %value
+        or return "no clawed back inputs";
+    foreach my $out (grep { exists $value{$_->scripthash} } @{$self->out}) {
+        $value{$out->scripthash} -= $out->value;
+    }
+    if (my ($scripthash) = grep { $value{$_} > 0 } sort keys %value) {
+        return sprintf("%lu is not returned to %s", $value{$scripthash}, unpack("H*", $scripthash));
+    }
+    return undef;
 }
 
 sub token_output_as_hashref {

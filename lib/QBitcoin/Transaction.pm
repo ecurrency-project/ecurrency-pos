@@ -114,7 +114,7 @@ sub get { # only cached
 }
 
 sub is_mempool_limited {
-    $_[0]->{tx_type} == TX_TYPE_STANDARD || $_[0]->{tx_type} == TX_TYPE_TOKENS;
+    $_[0]->{tx_type} == TX_TYPE_STANDARD || is_tokens_type($_[0]->{tx_type});
 }
 
 sub _mempool_insert {
@@ -556,6 +556,10 @@ sub serialize {
     if ($self->is_slashing) {
         $data .= serialize_input_noscript($_) foreach @{$self->in};
     }
+    elsif ($self->is_clawback) {
+        # The clawed back outputs are spent without their scripts, the same form as a slashing input
+        $data .= $self->is_clawback_input($_) ? serialize_input_noscript($_) : serialize_input($_) foreach @{$self->in};
+    }
     else {
         $data .= serialize_input($_) foreach @{$self->in};
     }
@@ -578,7 +582,7 @@ sub serialize_unsigned {
         $data .= serialize_input_raw($_) foreach @{$self->in_raw};
     }
     else {
-        $data .= serialize_input_unsigned($_) foreach @{$self->in};
+        $data .= $self->is_clawback_input($_) ? serialize_input_noscript($_) : serialize_input_unsigned($_) foreach @{$self->in};
     }
     $data .= varint(scalar @{$self->out});
     $data .= serialize_output($_) foreach @{$self->out};
@@ -619,6 +623,9 @@ sub sign_hash {
 
     # A stake is signed as a whole only: its signature is the signature of the block
     return undef if $self->is_stake && $sighash_type != SIGHASH_ALL;
+    # So is a clawback: its clawed back inputs have no signatures of their own, so anyone could add
+    # an output of the token as such an input to a transaction which is not signed as a whole
+    return undef if $self->is_clawback && $sighash_type != SIGHASH_ALL;
 
     my $per_input = ($sighash_type & SIGHASH_ANYONECANPAY) || $sighash_type == SIGHASH_SINGLE;
     my $cached_hash = $per_input ? \$self->{sign_hash}->[$sighash_type]->[$input_num] : \$self->{sign_hash}->[$sighash_type];
@@ -697,10 +704,12 @@ sub as_hashref {
 sub input_as_hashref {
     my $in = shift;
     $in->{siglist} or die "Undefined siglist during input_as_hashref";
-    my $redeem_script = $in->{txo}->redeem_script // ""; # Slashing txo has no redeem_script
+    # An input spent without its script (slashing, clawback) may have no redeem_script: its address is of its txo
+    my $redeem_script = $in->{txo}->redeem_script // "";
     my $alg = 0;
     $alg = unpack("xC", $in->{siglist}->[0]) if @{$in->{siglist}} && length($in->{siglist}->[0]) > 1;
-    my $hash = $alg & CRYPT_ALGO_POSTQUANTUM ? hash256($redeem_script) : hash160($redeem_script);
+    my $hash = !defined($in->{txo}->redeem_script) ? $in->{txo}->scripthash :
+        $alg & CRYPT_ALGO_POSTQUANTUM ? hash256($redeem_script) : hash160($redeem_script);
     return {
         txid          => unpack("H*", $in->{txo}->tx_in),
         num           => $in->{txo}->num+0,
@@ -843,7 +852,7 @@ sub deserialize {
         $slashing = QBitcoin::Slashing->deserialize($data) // return undef;
     }
     my $token_hash;
-    $token_hash = $data->get_string() if $tx_type == TX_TYPE_TOKENS;
+    $token_hash = $data->get_string() if is_tokens_type($tx_type);
     my $inputs = $data->get_varint // return undef;
     $inputs <= MAX_INPUTS_PER_TX or return undef;
     my @input  = map { deserialize_input($data)  // return undef } 1 .. $inputs;
@@ -880,10 +889,10 @@ sub deserialize {
 
     my $self = $class->new(
         in_raw        => \@input,
-        out           => create_outputs(\@output, $hash, $tx_type == TX_TYPE_TOKENS ? $token_hash || $hash : undef),
+        out           => create_outputs(\@output, $hash, is_tokens_type($tx_type) ? $token_hash || $hash : undef),
         $up ? UPGRADE_POW ? ( up => $up, upgrade_level => $upgrade_level ) : ( coins_created => $up ) : (),
         tx_type       => $tx_type,
-        $tx_type == TX_TYPE_TOKENS ? ( token_hash => $token_hash ) : (),
+        is_tokens_type($tx_type) ? ( token_hash => $token_hash ) : (),
         $slashing ? ( slashing => $slashing ) : (),
         hash          => $hash,
         size          => $end_index - $start_index,
@@ -997,6 +1006,8 @@ sub create_outputs {
 sub load_inputs {
     my $self = shift;
     my ($unsigned) = @_;
+    # An input may have no redeem_script if the transaction is not signed yet ($unsigned) or the input
+    # is spent without its script: all the inputs of a slashing, the clawed back inputs of a clawback
 
     my @loaded_inputs;
     my @need_load_txo;
@@ -1005,7 +1016,7 @@ sub load_inputs {
     my $inputs = delete $self->{in_raw};
     foreach my $in (@$inputs) {
         if (my $txo = QBitcoin::TXO->get($in)) {
-            unless (($unsigned && $in->{redeem_script} eq "") || $txo->set_redeem_script($in->{redeem_script}) == 0) {
+            unless ((($unsigned || $self->is_clawback_input($in)) && $in->{redeem_script} eq "") || $txo->set_redeem_script($in->{redeem_script}) == 0) {
                 Warningf("Incorrect redeem_script for input %s on %s", $txo->tx_in_str, $self->hash_str);
                 return undef;
             }
@@ -1036,7 +1047,7 @@ sub load_inputs {
         my $class = ref $self;
         foreach my $in (@need_load_txo) {
             if (my $txo = QBitcoin::TXO->get($in)) {
-                unless (($unsigned && $in->{redeem_script} eq "") || $txo->set_redeem_script($in->{redeem_script}) == 0) {
+                unless ((($unsigned || $self->is_clawback_input($in)) && $in->{redeem_script} eq "") || $txo->set_redeem_script($in->{redeem_script}) == 0) {
                     Warningf("Incorrect redeem_script for input %s on %s", $txo->tx_in_str, $self->hash_str);
                     return undef;
                 }
@@ -1096,7 +1107,9 @@ sub calculate_hash {
 sub is_standard { $_[0]->{tx_type} == TX_TYPE_STANDARD }
 sub is_stake    { $_[0]->{tx_type} == TX_TYPE_STAKE    }
 sub is_coinbase { $_[0]->{tx_type} == TX_TYPE_COINBASE }
-sub is_tokens   { $_[0]->{tx_type} == TX_TYPE_TOKENS   }
+# A tokens transaction of any type, see TOKENS_TX_TYPES
+sub is_tokens   { is_tokens_type($_[0]->{tx_type}) }
+sub is_clawback { $_[0]->{tx_type} == TX_TYPE_TOKENS_CLAWBACK }
 sub is_slashing { $_[0]->{tx_type} == TX_TYPE_SLASHING }
 
 sub validate_coinbase {
@@ -1208,7 +1221,7 @@ sub validate {
                 $txo->tx_in_str, $txo->num, $self->hash_str);
             return -1;
         }
-        if (length($txo->redeem_script) > MAX_REDEEM_SCRIPT_SIZE) {
+        if (length($txo->redeem_script // "") > MAX_REDEEM_SCRIPT_SIZE) {
             Warningf("Too large redeem script size %u in transaction %s input %s:%u",
                 length($txo->redeem_script), $self->hash_str, $txo->tx_in_str, $txo->num);
             return -1;
@@ -1385,6 +1398,8 @@ sub check_input_script {
     return 0 if $self->is_slashing;
     foreach my $num (0 .. $#{$self->in}) {
         my $in = $self->in->[$num];
+        # A clawed back output is spent by the token permission, not by its script (validate_tokens_tx)
+        next if $self->is_clawback_input($in);
         if ($in->{txo}->check_script($in->{siglist}, $self, $num) != 0) {
             Warningf("Unmatched check script for input %s:%u in transaction %s",
                 $in->{txo}->tx_in_str, $in->{txo}->num, $self->hash_str);
@@ -1487,7 +1502,7 @@ sub pre_load {
             }
             $attr->{slashing} = QBitcoin::Slashing->from_row($s);
         }
-        if ($attr->{tx_type} == TX_TYPE_TOKENS) {
+        if (is_tokens_type($attr->{tx_type})) {
             my $token_hash;
             if ($attr->{token_id} ) {
                 my ($token_tx) = QBitcoin::Transaction->fetch(id => $attr->{token_id});

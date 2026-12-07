@@ -593,7 +593,7 @@ sub cmd_gettxspendingprevout {
 }
 
 
-$PARAMS{createrawtransaction} = "inputs outputs";
+$PARAMS{createrawtransaction} = "inputs outputs clawback?";
 $HELP{createrawtransaction} = qq(
 Create a transaction spending the given inputs and creating new outputs.
 Outputs can be addresses or data.
@@ -618,13 +618,16 @@ Arguments:
          "address": amount,      (numeric or string, required) A key-value pair. The key (string) is the qbitcoin address, the value (float or string) is the amount in QBTC
          "token_id": "hex",      (numeric or string, optional) Token id, txid of the token creation transaction or empty for new token
          "token_amount": amount, (numeric or string, optional) Amount in tokens
-         "token_permissions": [ "mint", ... ], (json array, optional) Token permissions
+         "token_permissions": [ "mint", ... ], (json array, optional) Token permissions: "mint", "clawback"
          "token_decimals": n,    (numeric, optional) Token decimals, valid only for token creation, 0 to 18
          "token_name": "str",    (string, optional) Token name, valid only for token creation
          "token_symbol": "str",  (string, optional) Token symbol, valid only for token creation
        },
        ...
      ]
+3. clawback                    (boolean, optional, default=false) Create a clawback transaction: its inputs which are
+                               left without signatures are outputs of the token spent by the clawback permission,
+                               and the transaction must return their value in QBTC to their addresses
 
 Result:
 "hex"    (string) hex string of the transaction
@@ -637,6 +640,7 @@ sub cmd_createrawtransaction {
     my $self = shift;
     my $inputs  = $self->args->[0];
     my $outputs = $self->args->[1];
+    my $clawback = $self->args->[2] // FALSE;
     @$inputs <= MAX_INPUTS_PER_TX
         or return $self->response_error("Too many inputs: " . @$inputs . " > " . MAX_INPUTS_PER_TX, ERR_INVALID_REQUEST);
     @$outputs <= MAX_OUTPUTS_PER_TX
@@ -655,10 +659,13 @@ sub cmd_createrawtransaction {
             $token_hash //= $out_token_hash;
         }
     }
+    if ($clawback && !length($token_hash // "")) {
+        return $self->response_error("No token_id of an existing token in outputs for clawback", ERR_INVALID_REQUEST);
+    }
     my $tx = QBitcoin::Transaction->new(
         in      => \@in,
         out     => \@out,
-        tx_type => defined($token_hash) ? TX_TYPE_TOKENS : TX_TYPE_STANDARD,
+        tx_type => $clawback ? TX_TYPE_TOKENS_CLAWBACK : defined($token_hash) ? TX_TYPE_TOKENS : TX_TYPE_STANDARD,
         defined($token_hash) ? (token_hash => $token_hash) : (),
     );
     my $tx_data = $tx->serialize_unsigned;
@@ -810,6 +817,9 @@ sub cmd_signrawtransactionwithkey {
         if ($address) {
             $tx->make_sign($in, $address, $num);
         }
+        elsif ($tx->is_clawback) {
+            # Left without signatures: a clawed back input, checked below with the others
+        }
         else {
             push @errors, {
                 txid       => unpack("H*", $txo->tx_in),
@@ -820,6 +830,9 @@ sub cmd_signrawtransactionwithkey {
         }
     }
     if (!@errors) {
+        if ($tx->is_clawback and my $error = $tx->clawback_error) {
+            return $self->response_error("Clawback check failed: $error", ERR_INVALID_REQUEST);
+        }
         $tx->calculate_hash;
         if (QBitcoin::Transaction->check_by_hash($tx->hash)) {
             return $self->response_error("Transaction already published.", ERR_VERIFY_ALREADY_IN_CHAIN);

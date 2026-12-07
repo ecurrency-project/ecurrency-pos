@@ -37,6 +37,7 @@ use QBitcoin::ProtocolState qw(blockchain_synced mempool_synced);
 use constant MAX_TXO_PER_ADDRESS => 10_000;
 
 my $SQL_IS_TOKEN_TRANSFER = "LENGTH(data) = 9 AND SUBSTR(data, 1, 1) = UNHEX('" . unpack("H2", TOKEN_TXO_TYPE_TRANSFER) . "')";
+my $SQL_TOKENS_TX_TYPES = "(" . join(",", @{&TOKENS_TX_TYPES}) . ")";
 
 # returns list of arrays [ txid, value, block_height ] for blockchain and [ txid, value, received_time ] for mempool
 sub get_address_txs {
@@ -343,6 +344,7 @@ sub _add_token_data {
         my $permissions = unpack("C", substr($data, 1, 1));
         my @perms;
         push (@perms, 'mint') if $permissions & TOKEN_PERMISSION_MINT;
+        push (@perms, 'clawback') if $permissions & TOKEN_PERMISSION_CLAWBACK;
         $utxo->{token_permissions} = \@perms;
     }
 }
@@ -362,7 +364,7 @@ sub get_address_utxo {
                 block_pos    => $txo->[4],
                 tx_type      => TX_TYPES_NAMES->[$txo->[5]],
             };
-            if ($txo->[5] == TX_TYPE_TOKENS) {
+            if (is_tokens_type($txo->[5])) {
                 if ($txo->[7]) {
                     if (!exists $token_hash{$txo->[7]}) {
                         my ($token_tx) = QBitcoin::Transaction->fetch(id => $txo->[7]);
@@ -471,13 +473,13 @@ sub tokens_received {
     if ((my $script = QBitcoin::RedeemScript->find(hash => $scripthash)) && (my ($token_tx) = QBitcoin::Transaction->fetch(hash => $token_hash))) {
         my $result;
         state $unpack_value = _unpack_data_value();
-        my $sql = "SELECT IFNULL(SUM($unpack_value), 0) AS value FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in = tx_in.id) WHERE scripthash = ? AND tx_in.tx_type = ? AND IFNULL(tx_in.token_id, tx_in.id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER";
+        my $sql = "SELECT IFNULL(SUM($unpack_value), 0) AS value FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in = tx_in.id) WHERE scripthash = ? AND tx_in.tx_type IN $SQL_TOKENS_TX_TYPES AND IFNULL(tx_in.token_id, tx_in.id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER";
         if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
             $sql .= " AND tx_in.block_height <= ?";
-            ($result) = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS, $token_tx->{id}, $blockchain_height - $minconf + 1);
+            ($result) = dbh->selectall_array($sql, undef, $script->id, $token_tx->{id}, $blockchain_height - $minconf + 1);
         }
         else {
-            ($result) = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS, $token_tx->{id});
+            ($result) = dbh->selectall_array($sql, undef, $script->id, $token_tx->{id});
         }
         $value = $result->[0] // 0;
         $value += 0;
@@ -523,18 +525,18 @@ sub tokens_balance {
         if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
             ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $blockchain_height - $minconf + 1 }, -sortby => 'id DESC', -limit => 1);
         }
-        my $sql = "SELECT SUM($unpack_value) FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE tx_out IS NULL AND scripthash = ? AND tx_in.tx_type = ? AND IFNULL(tx_in.token_id, tx_in.id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER";
+        my $sql = "SELECT SUM($unpack_value) FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE tx_out IS NULL AND scripthash = ? AND tx_in.tx_type IN $SQL_TOKENS_TX_TYPES AND IFNULL(tx_in.token_id, tx_in.id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER";
         if (defined $last_tx) {
             $sql .= " AND tx_in <= ?";
-            ($result) = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS, $token_id, $last_tx->{id});
+            ($result) = dbh->selectall_array($sql, undef, $script->id, $token_id, $last_tx->{id});
             # Store inputs that have not enough confirmations to exclude them later
             my $fresh_inputs_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash = ? AND tx_out IS NULL AND tx_in > ?";
             %fresh_inputs = map { $_->[0] => 1 } dbh->selectall_array($fresh_inputs_sql, undef, $script->id, $last_tx->{id});
         }
         else {
-            ($result) = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS, $token_id);
+            ($result) = dbh->selectall_array($sql, undef, $script->id, $token_id);
         }
-        DEBUG_ORM && Debugf("sql: [%s], values: [%s]", $sql, join(',', $script->id, TX_TYPE_TOKENS, $token_id, $last_tx ? $last_tx->{id} : ()));
+        DEBUG_ORM && Debugf("sql: [%s], values: [%s]", $sql, join(',', $script->id, $token_id, $last_tx ? $last_tx->{id} : ()));
         DEBUG_ORM && Debugf("result: [%u]", $result->[0] // 0);
         $value = $result->[0] // 0;
         $value += 0;
@@ -555,7 +557,7 @@ sub tokens_balance {
                 }
                 else {
                     my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                    next if $tx_in->{tx_type} != TX_TYPE_TOKENS || ($tx_in->{token_id} || $tx_in->{id}) != $token_id;
+                    next if !is_tokens_type($tx_in->{tx_type}) || ($tx_in->{token_id} || $tx_in->{id}) != $token_id;
                 }
                 $value -= unpack("Q<", substr($in->{txo}->data, 1, 8));
             }
@@ -593,7 +595,7 @@ sub tokens_balance {
             }
             else {
                 my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                next if $tx_in->{tx_type} != TX_TYPE_TOKENS || ($tx_in->{token_id} || $tx_in->{id}) != $token_id;
+                next if !is_tokens_type($tx_in->{tx_type}) || ($tx_in->{token_id} || $tx_in->{id}) != $token_id;
             }
             $value -= unpack("Q<", substr($in->{txo}->data, 1, 8));
         }
@@ -619,18 +621,18 @@ sub all_tokens_balance {
         if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
             ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $blockchain_height - $minconf + 1 }, -sortby => 'id DESC', -limit => 1);
         }
-        my $sql = "SELECT IFNULL(tx_in.token_id, tx_in.id) AS token_id, SUM($unpack_value) AS value FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE tx_out IS NULL AND scripthash = ? AND tx_in.tx_type = ? AND $SQL_IS_TOKEN_TRANSFER";
+        my $sql = "SELECT IFNULL(tx_in.token_id, tx_in.id) AS token_id, SUM($unpack_value) AS value FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE tx_out IS NULL AND scripthash = ? AND tx_in.tx_type IN $SQL_TOKENS_TX_TYPES AND $SQL_IS_TOKEN_TRANSFER";
         if (defined $last_tx) {
             $sql .= " AND tx_in <= ?";
             $sql .= " GROUP BY token_id";
-            @result = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS, $last_tx->{id});
+            @result = dbh->selectall_array($sql, undef, $script->id, $last_tx->{id});
             # Store inputs that have not enough confirmations to exclude them later
             my $fresh_inputs_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash = ? AND tx_out IS NULL AND tx_in > ?";
             %fresh_inputs = map { $_->[0] => 1 } dbh->selectall_array($fresh_inputs_sql, undef, $script->id, $last_tx->{id});
         }
         else {
             $sql .= " GROUP BY token_id";
-            @result = dbh->selectall_array($sql, undef, $script->id, TX_TYPE_TOKENS);
+            @result = dbh->selectall_array($sql, undef, $script->id);
         }
         foreach my $result (@result) {
             $value_by_id{$result->[0]} = $result->[1]+0;
@@ -664,7 +666,7 @@ sub all_tokens_balance {
                 }
                 else {
                     my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                    next if $tx_in->{tx_type} != TX_TYPE_TOKENS;
+                    next if !is_tokens_type($tx_in->{tx_type});
                     if ($tx_in->{token_id}) {
                         $tokens = $token_hash_by_id{$tx_in->{token_id}}
                             or next;
@@ -711,7 +713,7 @@ sub all_tokens_balance {
             }
             else {
                 my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                next if $tx_in->{tx_type} != TX_TYPE_TOKENS;
+                next if !is_tokens_type($tx_in->{tx_type});
                 if ($tx_in->{token_id}) {
                     $tokens = $token_hash_by_id{$tx_in->{token_id}}
                         or next;
@@ -733,7 +735,7 @@ sub _matched_token {
         return $tx->is_tokens && ($tx->token_hash || $tx->hash) eq $token_hash;
     }
     elsif ($token_id && (($tx) = QBitcoin::Transaction->fetch(hash => $txid))) {
-        return $tx->{tx_type} == TX_TYPE_TOKENS && ($tx->{token_id} || $tx->{id}) == $token_id;
+        return is_tokens_type($tx->{tx_type}) && ($tx->{token_id} || $tx->{id}) == $token_id;
     }
     else {
         return undef;
@@ -813,8 +815,8 @@ sub get_tokens_txs {
 
     if (@txs_inmem < $chain_limit && $script && $token_id) {
         state $unpack_value = _unpack_data_value();
-        my @txs_in = dbh->selectall_array("SELECT hash, SUM($unpack_value) AS amount, block_height, block_pos FROM `" . QBitcoin::Transaction->TABLE . "` tx JOIN `" . QBitcoin::TXO->TABLE . "` txo ON (tx_in = id) WHERE scripthash = ? AND (? IS NULL OR tx_in < ?) AND tx_type = ? AND IFNULL(token_id, id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER GROUP BY tx_in ORDER BY tx_in DESC LIMIT ?", undef, $script->id, $skip_before_id, $skip_before_id, TX_TYPE_TOKENS, $token_id, $chain_limit - @txs_inmem);
-        my @txs_out = dbh->selectall_array("SELECT hash, amount, block_height, block_pos FROM `" . QBitcoin::Transaction->TABLE . "` tx JOIN (SELECT tx_out, -SUM($unpack_value) AS amount FROM `" . QBitcoin::TXO->TABLE . "` txo JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in.id = tx_in) WHERE scripthash = ? AND tx_out IS NOT NULL AND (? IS NULL OR tx_out < ?) AND tx_type = ? AND IFNULL(token_id, id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER GROUP BY tx_out ORDER BY tx_out DESC LIMIT ?) AS t ON (tx_out = id)", undef, $script->id, $skip_before_id, $skip_before_id, TX_TYPE_TOKENS, $token_id, $chain_limit - @txs_inmem);
+        my @txs_in = dbh->selectall_array("SELECT hash, SUM($unpack_value) AS amount, block_height, block_pos FROM `" . QBitcoin::Transaction->TABLE . "` tx JOIN `" . QBitcoin::TXO->TABLE . "` txo ON (tx_in = id) WHERE scripthash = ? AND (? IS NULL OR tx_in < ?) AND tx_type IN $SQL_TOKENS_TX_TYPES AND IFNULL(token_id, id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER GROUP BY tx_in ORDER BY tx_in DESC LIMIT ?", undef, $script->id, $skip_before_id, $skip_before_id, $token_id, $chain_limit - @txs_inmem);
+        my @txs_out = dbh->selectall_array("SELECT hash, amount, block_height, block_pos FROM `" . QBitcoin::Transaction->TABLE . "` tx JOIN (SELECT tx_out, -SUM($unpack_value) AS amount FROM `" . QBitcoin::TXO->TABLE . "` txo JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in.id = tx_in) WHERE scripthash = ? AND tx_out IS NOT NULL AND (? IS NULL OR tx_out < ?) AND tx_type IN $SQL_TOKENS_TX_TYPES AND IFNULL(token_id, id) = ?+0 AND $SQL_IS_TOKEN_TRANSFER GROUP BY tx_out ORDER BY tx_out DESC LIMIT ?) AS t ON (tx_out = id)", undef, $script->id, $skip_before_id, $skip_before_id, $token_id, $chain_limit - @txs_inmem);
         my %txs_in = map { $_->[0] => $_ } @txs_in;
         foreach my $tx (@txs_out) {
             if (exists $txs_in{$tx->[0]}) {
@@ -918,6 +920,9 @@ sub create_txo {
                 foreach my $attr (@{$out->{$key}}) {
                     if ($attr eq "mint") {
                         $permissions |= TOKEN_PERMISSION_MINT;
+                    }
+                    elsif ($attr eq "clawback") {
+                        $permissions |= TOKEN_PERMISSION_CLAWBACK;
                     }
                 }
             }

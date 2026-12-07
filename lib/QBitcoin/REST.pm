@@ -554,11 +554,15 @@ sub wallet_tx_create {
         }
     }
     @out or return $self->http_response(400, "No valid outputs");
+    my $clawback = $content->{clawback};
+    if ($clawback && !length($token_hash // "")) {
+        return $self->http_response(400, "No token_id of an existing token in outputs for clawback");
+    }
 
     my $tx = QBitcoin::Transaction->new(
         in_raw  => \@in,
         out     => \@out,
-        tx_type => defined($token_hash) ? TX_TYPE_TOKENS : TX_TYPE_STANDARD,
+        tx_type => $clawback ? TX_TYPE_TOKENS_CLAWBACK : defined($token_hash) ? TX_TYPE_TOKENS : TX_TYPE_STANDARD,
         defined($token_hash) ? (token_hash => $token_hash) : (),
     );
 
@@ -579,7 +583,8 @@ sub wallet_tx_create {
     QBitcoin::Wallet->signing_available
         or return $self->http_response(409, "The wallet is locked; unlock it with walletunlock or enable staking in the web admin interface");
 
-    # Verify all inputs are ours and sign
+    # Verify all inputs are ours and sign; an input of a clawback which is not ours is left
+    # without signatures as a clawed back one
     my $input_amount = 0;
     foreach my $num (0 .. $#{$tx->in}) {
         my $in = $tx->in->[$num];
@@ -591,11 +596,16 @@ sub wallet_tx_create {
             return $self->http_response(400, sprintf("Input %s:%u already spent", $txo->tx_in_str, $txo->num));
         }
         $input_amount += $txo->value;
-        my $address = QBitcoin::MyAddress->get_by_hash($txo->scripthash, 0)
+        my $address = QBitcoin::MyAddress->get_by_hash($txo->scripthash, 0);
+        next if !$address && $tx->is_clawback;
+        $address
             or return $self->http_response(400, sprintf("Input %s:%u does not belong to a known address", $txo->tx_in_str, $txo->num));
         $address->private_key
             or return $self->http_response(400, "No private key for address " . $address->address);
         $tx->make_sign($in, $address, $num);
+    }
+    if ($tx->is_clawback and my $error = $tx->clawback_error) {
+        return $self->http_response(400, "Clawback check failed: $error");
     }
 
     $tx->calculate_hash;
