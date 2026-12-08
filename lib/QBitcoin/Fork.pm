@@ -17,6 +17,8 @@ use strict;
 # an idle worker gets EOF at once, a busy one after it has sent its response. Then the
 # worker exits, which closes the other end, and this EOF is how the master learns of
 # the exit: a socket in the select() set wakes up the main loop, a SIGCHLD does not.
+# When all the workers are busy the requests wait in the master for a free one, see
+# _enqueue(): the master does not process them itself.
 # Requests that modify in-memory or database state are never relayed and are
 # processed in the main process.
 
@@ -57,6 +59,10 @@ my @LISTEN_SOCKETS;
 my %WORKERS;
 # pid => worker which was told to exit and has not closed its end of the socket pair yet
 my %RETIRED;
+# The requests waiting for a free worker: client key => [ { client, request }, ... ]
+# and the keys in the order the clients are served, see _enqueue()
+my %QUEUE;
+my @QUEUE_ORDER;
 my %WORKER_CALLBACKS; # pid => function to call when the child has exited, for any child of ours
 my $IS_CHILD = 0;
 my $AUTH_FAILURE = 0;
@@ -128,44 +134,129 @@ sub _signature {
     return $STATE_SIGNATURE->() . ":" . $LOCAL_STATE;
 }
 
-# Hand the request over to a snapshot worker. Returns true if the worker has taken it:
-# the connection stays in the master and gets relayed_response() or relay_failed() later.
+# Hand the request over to a snapshot worker. Returns true if a worker has taken it or
+# will take it when one is free: the connection stays in the master and gets
+# relayed_response(), relay_failed() or relay_unavailable() later.
 # Returns undef if the request must be processed by the caller: in a worker itself,
-# when fork is disabled or fails, or when all the workers are busy.
+# when fork is disabled or when there is no worker and no way to start one.
+# The master does not process a read-only request just because all the workers are busy:
+# its time belongs to the blockchain, and one more executor adds little to the workers.
 sub dispatch {
     my $class = shift;
     my ($connection, $request) = @_;
 
-    return undef if $IS_CHILD || !enabled();
-    _retire_stale();
-    my ($worker) = grep { !$_->{busy} } values %WORKERS;
-    $worker //= _start_worker($connection)
-        or return undef;
-    my $data = freeze([ $connection->relay_attrs, $request ]);
-    $worker->{wbuf} = pack("N", length($data)) . $data;
-    if (!_write($worker)) {
-        # The worker has died while it was idle, process the request ourselves
-        _forget($worker);
-        return undef;
+    return undef if $IS_CHILD || !enabled() || max_children() <= 0;
+    # Not ahead of those who wait already
+    if (!@QUEUE_ORDER) {
+        return 1 if _assign($connection, $request);
+        %WORKERS
+            or return undef;
     }
-    $worker->{busy} = 1;
-    $worker->{served}++;
-    $worker->{key} = throttle_key($connection->addr);
-    $worker->{ip} = $connection->ip;
-    weaken($worker->{client} = $connection);
+    _enqueue($connection, $request);
     return 1;
+}
+
+# Give the request to a worker right now. Returns false if there is no free worker
+# and a new one cannot be started (the limit is reached or fork fails)
+sub _assign {
+    my ($connection, $request) = @_;
+
+    my $data;
+    while (1) {
+        _retire_stale();
+        my ($worker) = grep { !$_->{busy} } values %WORKERS;
+        my $started = !$worker;
+        $worker //= _start_worker($connection)
+            or return 0;
+        $data //= freeze([ $connection->relay_attrs, $request ]);
+        $worker->{wbuf} = pack("N", length($data)) . $data;
+        if (!_write($worker)) {
+            # The worker has died while it was idle, take another one
+            _forget($worker);
+            return 0 if $started;
+            next;
+        }
+        $worker->{busy} = 1;
+        $worker->{served}++;
+        $worker->{key} = throttle_key($connection->addr);
+        $worker->{ip} = $connection->ip;
+        weaken($worker->{client} = $connection);
+        return 1;
+    }
+}
+
+# The requests wait for a free worker in the order they came, but a client with many
+# requests does not hold the others: the clients are served in turn, one request each.
+# The queue has no limit of its own: each request in it holds a client connection,
+# and the number of those is limited
+sub _enqueue {
+    my ($connection, $request) = @_;
+
+    _queue_prune();
+    my $key = throttle_key($connection->addr);
+    push @QUEUE_ORDER, $key unless $QUEUE{$key};
+    my $entry = { request => $request };
+    weaken($entry->{client} = $connection);
+    push @{$QUEUE{$key}}, $entry;
+    Debugf("All the request handlers are busy, request from %s:%u waits (%u in the queue)",
+        $connection->ip, $connection->port, queued());
+    return;
+}
+
+# Forget the clients which have not waited for their turn
+sub _queue_prune {
+    foreach my $key (keys %QUEUE) {
+        @{$QUEUE{$key}} = grep { $_->{client} && $_->{client}->protocol } @{$QUEUE{$key}};
+        delete $QUEUE{$key} unless @{$QUEUE{$key}};
+    }
+    @QUEUE_ORDER = grep { $QUEUE{$_} } @QUEUE_ORDER;
+    return;
+}
+
+# Called when a worker may have become free
+sub _queue_run {
+    @QUEUE_ORDER
+        or return;
+    _queue_prune();
+    while (@QUEUE_ORDER) {
+        my $key = $QUEUE_ORDER[0];
+        my $entry = $QUEUE{$key}->[0];
+        my $client = $entry->{client};
+        my $assigned = _assign($client, $entry->{request});
+        last if !$assigned && %WORKERS; # wait for one of them
+        shift @QUEUE_ORDER;
+        shift @{$QUEUE{$key}};
+        if (@{$QUEUE{$key}}) {
+            push @QUEUE_ORDER, $key; # the next request of this client is after the other clients
+        }
+        else {
+            delete $QUEUE{$key};
+        }
+        if (!$assigned) {
+            # No worker is left and a new one cannot be started
+            $client->protocol->relay_unavailable($entry->{request});
+            _queue_prune(); # the request was long, and it could close any connection
+        }
+    }
+    return;
+}
+
+# Number of the requests waiting for a free worker
+sub queued {
+    my $count = 0;
+    $count += @$_ foreach values %QUEUE;
+    return $count;
 }
 
 sub _start_worker {
     my ($connection) = @_;
 
     if (keys %WORKERS >= max_children()) {
-        Debugf("Too many forked request handlers (%u), process request inline", scalar keys %WORKERS);
         return undef;
     }
     my ($sock, $child_sock);
     if (!socketpair($sock, $child_sock, AF_UNIX, SOCK_STREAM, 0)) {
-        Warningf("Cannot create socket pair for request handler: %s, process request inline", $!);
+        Warningf("Cannot create socket pair for request handler: %s", $!);
         return undef;
     }
     my $signature = _signature();
@@ -173,7 +264,7 @@ sub _start_worker {
     my $db_entry = db_pool_take();
     my $pid = fork();
     if (!defined $pid) {
-        Warningf("Cannot fork request handler: %s, process request inline", $!);
+        Warningf("Cannot fork request handler: %s", $!);
         db_pool_release($db_entry) if $db_entry;
         return undef;
     }
@@ -216,7 +307,8 @@ sub _close_inherited {
     close($_->socket) foreach grep { $_->socket } QBitcoin::ConnectionList->list;
     # The master's ends of the other workers' socket pairs
     close($_->{sock}) foreach values(%WORKERS), values(%RETIRED);
-    %WORKERS = %RETIRED = ();
+    %WORKERS = %RETIRED = %QUEUE = ();
+    @QUEUE_ORDER = ();
     return;
 }
 
@@ -454,6 +546,7 @@ sub process_io {
     foreach my $worker (values %RETIRED) {
         _read_retired($worker) if vec($rin, $worker->{fileno}, 1) == 1;
     }
+    _queue_run();
     return;
 }
 
@@ -465,6 +558,8 @@ sub workers {
 # Called on shutdown: the clients waiting for a response do not get it
 sub close_workers {
     my $class = shift;
+    %QUEUE = ();
+    @QUEUE_ORDER = ();
     my %busy = map { $_->{pid} => 1 } grep { $_->{busy} } values %WORKERS;
     _forget($_) foreach values %WORKERS;
     # An idle worker exits at once. Wait for it: then its database connection is back

@@ -63,17 +63,24 @@ sub receive {
     $self->connection->recvbuf = "";
     if ($self->request_is_read_only($http_request)) {
         if (QBitcoin::Fork->dispatch($self->connection, $request)) {
-            # A snapshot worker processes the request, see relayed_response()
+            # A snapshot worker processes the request, now or when one is free,
+            # see relayed_response()
             $self->in_worker = 1;
             return 0;
         }
         # We are the worker, or there is no worker for the request (fork is disabled
-        # or unavailable, all the workers are busy): process the request here
+        # or unavailable): process the request here
     }
     else {
         # Whatever the request changes, the snapshots of the workers do not have it
         QBitcoin::Fork->state_changed;
     }
+    return $self->process_here($http_request);
+}
+
+sub process_here {
+    my $self = shift;
+    my ($http_request) = @_;
     my $res = eval { $self->process_request($http_request) };
     if ($@) {
         my $error = "$@";
@@ -118,6 +125,18 @@ sub relay_failed {
     $self->in_worker = 0;
     $self->update_time = time();
     return $self->response_error("Internal error", ERR_INTERNAL_ERROR);
+}
+
+# The request waited for a snapshot worker, but none is left and none can be started
+sub relay_unavailable {
+    my $self = shift;
+    my ($request) = @_;
+    $self->in_worker = 0;
+    $self->update_time = time();
+    my $connection = $self->connection;
+    $self->process_here(HTTP::Request->parse($request)) == 0
+        or $connection->failed(); # as the main loop does after receive()
+    return;
 }
 
 # Brute-force limit for the wallet password, keyed by the remote address:
