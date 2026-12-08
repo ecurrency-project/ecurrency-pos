@@ -45,6 +45,7 @@ use QBitcoin::Script qw(op_pushdata);
 use QBitcoin::Crypto qw(hash160);
 use QBitcoin::Address qw(address_by_hash);
 use QBitcoin::Utils qw(address_balance);
+use QBitcoin::ORM qw(dbh wal_checkpoint_truncate);
 
 $config->{regtest} = 1;
 $config->{snapshot_max_age} = 60;
@@ -180,6 +181,23 @@ is(balance_response($request), $expected, "the worker still has the blocks of it
 $expected -= $paid[9]->out->[0]->value + $paid[10]->out->[0]->value;
 $request = balance_request($address);
 is(balance_response($request), $expected, "balance by a worker forked after that");
+
+# --- The snapshot lives as long as the worker, and no longer ---
+
+my ($worker_pid) = QBitcoin::Fork->workers;
+SKIP: {
+    skip "not SQLite", 3 if dbh->get_info(17) ne "SQLite";
+    my $orm_mock = Test::MockModule->new('QBitcoin::ORM');
+    $orm_mock->mock('Warningf', sub {});
+    ok(!wal_checkpoint_truncate(), "an idle worker keeps its snapshot of the database between the requests");
+    QBitcoin::Fork->state_changed;
+    for (1 .. 200) {
+        pump();
+        last unless kill(0, $worker_pid);
+    }
+    ok(!kill(0, $worker_pid), "the worker exits as soon as the master has changed something by itself");
+    ok(wal_checkpoint_truncate(), "and the replaced data can be purged from the WAL file at once");
+}
 
 QBitcoin::Fork->close_workers();
 

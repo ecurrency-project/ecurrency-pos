@@ -120,9 +120,15 @@ sub state_signature {
 }
 
 # The master has processed a request itself or has changed its state in some other way
-# which state_signature() does not show (the wallet, the brute-force counters)
+# which state_signature() does not show (the wallet, the brute-force counters). The idle
+# workers are told to exit right now and not when the next request comes: each of them
+# holds a snapshot of the database, and with SQLite such a reader keeps the replaced data
+# in the WAL file, which the request being processed may need to purge (see
+# QBitcoin::ORM::wal_checkpoint_truncate)
 sub state_changed {
-    $LOCAL_STATE++ unless $IS_CHILD;
+    return if $IS_CHILD;
+    $LOCAL_STATE++;
+    _retire_stale();
     return;
 }
 
@@ -367,7 +373,9 @@ sub _read {
         # Recorded even if the client has not waited for the response; the counters
         # are a part of the state the workers answer from
         throttle_failure($worker->{key}, $worker->{ip});
-        state_changed();
+        # Not state_changed(): the caller is in a loop over the workers, the stale ones
+        # are retired after it
+        $LOCAL_STATE++;
     }
     _forget($worker) if $flags & RESPONSE_LAST;
     $client->protocol->relayed_response($response) if $client && $client->protocol;
