@@ -24,7 +24,7 @@ our @EXPORT_OK = qw(dbh find fetch create replace update delete delete_by);
 push @EXPORT_OK, qw(IGNORE DEBUG_ORM for_log wal_checkpoint_truncate);
 push @EXPORT_OK, qw(db_alive db_failed mark_db_failed);
 push @EXPORT_OK, qw(db_pool_take db_pool_loaned db_pool_release db_pool_returned db_pool_maintain db_pool_close db_pool_stats);
-push @EXPORT_OK, qw(reset_dbh_after_fork disconnect_dbh);
+push @EXPORT_OK, qw(reset_dbh_after_fork disconnect_dbh db_snapshot_begin db_snapshot_end);
 push @EXPORT_OK, keys %{&DB_TYPES};
 our %EXPORT_TAGS = ( types => [ keys %{&DB_TYPES} ] );
 
@@ -42,9 +42,10 @@ use constant IGNORE => \undef; # { key => IGNORE } may be used to override defau
 # Opening a database connection (tcp connect, authentication handshake) costs more than
 # the whole short request, so the master keeps a few spare connections open and lends one
 # to each forked child; the child inherits it ready to use and never opens its own.
-# The master itself never runs queries on the pooled connections, so a child gets a
-# connection in a clean idle state. A connection is lent to at most one live child; when
-# the child exits the master validates the connection and puts it back into the pool.
+# The master itself never runs queries on the pooled connections, it only opens the
+# snapshot transaction of the child on the connection right before the fork (see below).
+# A connection is lent to at most one live child; when the child exits the master
+# validates the connection and puts it back into the pool.
 # The pool is not opened in advance in full: it grows by one connection each time a child
 # had to open its own because the pool was empty, and shrinks back when a connection stays
 # unused. So a node which gets no read-only requests keeps no spare connections at all,
@@ -63,6 +64,7 @@ my %DB_LOANED; # pid of a forked child => connection entry currently used by tha
 my $POOL_WANTED = 0; # number of connections the observed request rate needs
 my $POOL_RETRY_AT = 0;
 my $DB_FAILED; # message of an unrecoverable database error, see mark_db_failed()
+my $DB_SNAPSHOT; # this process (a forked request handler) reads the database inside a snapshot transaction
 
 sub dbh {
     return $dbh //= _connect();
@@ -115,13 +117,69 @@ sub _connect {
         $handle->do("PRAGMA journal_mode = WAL");
         $handle->do("PRAGMA busy_timeout = 5000");
         $handle->do("PRAGMA secure_delete = ON");
-    };
+    }
+    elsif ($handle->get_info(17) eq "MySQL") {
+        # WITH CONSISTENT SNAPSHOT (see _snapshot_begin) is silently ignored at any other
+        # level, and the level is a server setting which may be changed
+        $handle->do("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    }
     return $handle;
+}
+
+# A forked request handler answers from the memory of the master as it was at the fork,
+# and a part of that state is in the database: blocks up to max_db_height, see
+# QBitcoin::Block::Stored. The master goes on writing while the child works (it stores
+# the blocks the child still has in its memory, deletes the stored blocks of a replaced
+# branch), so the child must read the database as it was at the fork as well, otherwise
+# it counts such blocks twice or not at all. For that all its reads are made in one
+# read-only transaction with a snapshot of the database, which lives as long as the child.
+# A snapshot is taken by the first read in a transaction and not by its start, so a plain
+# begin is not enough: the master may commit between the fork and the first request of the
+# child. The snapshot must be there before the master goes on after the fork: either the
+# master opens it itself on the connection it lends to the child (db_pool_take), or the
+# child opens it on its own connection and the master waits for that (QBitcoin::Fork).
+sub _snapshot_begin {
+    my ($handle) = @_;
+    my $dbms = $handle->get_info(17);
+    if ($dbms eq "MySQL") {
+        $handle->do("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    }
+    elsif ($dbms eq "SQLite") {
+        $handle->do("PRAGMA query_only = ON"); # as READ ONLY above
+        $handle->do("BEGIN");
+        # Any read takes the snapshot; the tables of the node may be not there (tests)
+        $handle->selectrow_array("SELECT 1 FROM sqlite_master LIMIT 1");
+    }
+    else {
+        $handle->do("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        $handle->selectrow_array("SELECT 1");
+    }
+    return;
+}
+
+# Called in a forked child which got no connection from the master's pool: open the
+# snapshot transaction on the child's own connection. Dies on a database error
+sub db_snapshot_begin {
+    _snapshot_begin(dbh());
+    $DB_SNAPSHOT = 1;
+    return;
+}
+
+# Called in a forked child before it exits: a lent connection must return to the pool
+# of the master without an open transaction. Dies on a database error, then the child
+# must exit with non-zero status for the master to drop the connection
+sub db_snapshot_end {
+    $DB_SNAPSHOT && $dbh
+        or return;
+    $DB_SNAPSHOT = 0;
+    $dbh->do("COMMIT");
+    return;
 }
 
 # Called in a forked child: the inherited handle shares the connection with the parent,
 # so it must not be used and must not send a disconnect on DESTROY; drop it and use the
-# connection lent by the master (if any), otherwise the next dbh() call opens a fresh one
+# connection lent by the master (if any), otherwise the next dbh() call opens a fresh one.
+# The lent connection is already inside the snapshot transaction, see db_pool_take()
 sub reset_dbh_after_fork {
     my ($loaned) = @_;
     if ($dbh) {
@@ -137,6 +195,7 @@ sub reset_dbh_after_fork {
     @DB_POOL = ();
     %DB_LOANED = ();
     $dbh = $loaned->{dbh} if $loaned;
+    $DB_SNAPSHOT = $loaned ? 1 : 0;
     return;
 }
 
@@ -238,14 +297,20 @@ sub db_pool_stats {
     return (scalar @DB_POOL, scalar keys %DB_LOANED, $POOL_WANTED);
 }
 
-# Called in the master right before fork(): reserve a connection for the child.
-# Returns undef if the pool is empty, then the child opens its own connection as usual
-# and the master pre-opens one more connection for the next request.
+# Called in the master right before fork(): reserve a connection for the child and open
+# the snapshot transaction on it, so the child reads the database as it is at this moment
+# (see _snapshot_begin). Returns undef if the pool is empty, then the child opens its own
+# connection as usual and the master pre-opens one more connection for the next request.
 sub db_pool_take {
-    my $entry = pop @DB_POOL # the most recently used one, let the spare ones age out
-        or return _pool_missed();
-    $entry->{used} = time();
-    return $entry;
+    while (my $entry = pop @DB_POOL) { # the most recently used one, let the spare ones age out
+        if (eval { _snapshot_begin($entry->{dbh}); 1 }) {
+            $entry->{used} = $entry->{checked} = time();
+            return $entry;
+        }
+        Debugf("Pooled database connection is dead, drop it: %s", $@ =~ s/\s+$//r);
+        _disconnect($entry->{dbh});
+    }
+    return _pool_missed();
 }
 
 # The pool was empty, so all its connections are lent out and one more is needed than
@@ -263,10 +328,17 @@ sub db_pool_loaned {
     return;
 }
 
-# fork() failed, the reserved connection was not used by anyone
+# fork() failed, the reserved connection was not used by anyone. Close its snapshot
+# transaction: an idle one would keep the old row versions on the server
 sub db_pool_release {
     my ($entry) = @_;
-    push @DB_POOL, $entry;
+    if (eval { $entry->{dbh}->do("COMMIT"); 1 }) {
+        push @DB_POOL, $entry;
+    }
+    else {
+        Debugf("Pooled database connection is dead, drop it: %s", $@ =~ s/\s+$//r);
+        _disconnect($entry->{dbh});
+    }
     return;
 }
 

@@ -27,7 +27,7 @@ $dsn
     or plan skip_all => "No mysql server available";
 $config->{dsn} = $dsn;
 
-plan tests => 33;
+plan tests => 40;
 
 sub pool_idle {
     return (QBitcoin::ORM::db_pool_stats())[0];
@@ -36,6 +36,13 @@ sub pool_idle {
 sub pool_wanted {
     return (QBitcoin::ORM::db_pool_stats())[2];
 }
+
+# MariaDB tells whether a connection is inside a transaction, MySQL has no such variable
+sub in_transaction {
+    my ($dbh) = @_;
+    return eval { ($dbh->selectrow_array('SELECT @@in_transaction'))[0] };
+}
+my $KNOWS_TRANSACTION = defined(in_transaction(QBitcoin::ORM::dbh));
 
 # Fork a request handler the same way QBitcoin::Fork does, ask the child for the id of the
 # server connection it used and the result of a query on it, and let it exit with $exit_code
@@ -51,27 +58,29 @@ sub run_child {
     if (!$pid) {
         close($reader);
         QBitcoin::ORM::reset_dbh_after_fork($entry);
-        my ($conn_id, $answer) = eval {
+        my ($conn_id, $answer, $in_transaction) = eval {
+            QBitcoin::ORM::db_snapshot_begin() unless $entry;
             my $dbh = QBitcoin::ORM::dbh;
             if ($unfinished) {
                 my $sth = $dbh->prepare("SELECT 1 UNION SELECT 2 UNION SELECT 3");
                 $sth->execute();
                 $sth->fetchrow_array(); # and leave the rest of the rows unfetched
             }
-            $dbh->selectrow_array("SELECT CONNECTION_ID(), 6*7");
+            ($dbh->selectrow_array("SELECT CONNECTION_ID(), 6*7"), in_transaction($dbh));
         };
-        syswrite($writer, ($conn_id // 0) . ":" . ($answer // 0));
+        syswrite($writer, join(":", $conn_id // 0, $answer // 0, $in_transaction // ""));
         close($writer);
+        QBitcoin::ORM::db_snapshot_end() unless $exit_code;
         QBitcoin::ORM::disconnect_dbh();
         POSIX::_exit($exit_code // 0);
     }
     close($writer);
     QBitcoin::ORM::db_pool_loaned($entry, $pid) if $entry;
-    my ($conn_id, $answer) = split(/:/, readline($reader) // "");
+    my ($conn_id, $answer, $in_transaction) = split(/:/, readline($reader) // "");
     close($reader);
     waitpid($pid, 0);
     QBitcoin::ORM::db_pool_returned($pid, $?);
-    return { conn_id => $conn_id, answer => $answer, entry => $entry };
+    return { conn_id => $conn_id, answer => $answer, entry => $entry, in_transaction => $in_transaction };
 }
 
 # The pool is empty until a request handler needs a connection
@@ -98,6 +107,23 @@ ok($second->{entry}, "child got a pooled connection");
 is($second->{answer}, 42, "child made a query on the pooled connection");
 isnt($second->{conn_id}, $master_conn_id, "child did not use the master connection");
 is(pool_idle(), 1, "connection returned to the pool after the child exited");
+
+# The child reads the database as it is at the fork: the master opens the snapshot
+# transaction on the pooled connection before it forks, a child with its own connection
+# opens it itself. The connection returns to the pool without the transaction
+like(join(" ", QBitcoin::ORM::dbh->selectrow_array("SHOW SESSION VARIABLES LIKE 't%isolation'")), qr/REPEATABLE.READ/,
+    "repeatable read is set for the connection, a snapshot transaction needs it");
+SKIP: {
+    skip "the server does not tell whether a connection is in a transaction", 6 unless $KNOWS_TRANSACTION;
+    is($first->{in_transaction}, 1, "a child with its own connection reads in a transaction");
+    is($second->{in_transaction}, 1, "a child with a pooled connection reads in a transaction");
+    my $taken = QBitcoin::ORM::db_pool_take();
+    is($taken->{dbh}, $second->{entry}->{dbh}, "the returned connection is taken again");
+    is(in_transaction($taken->{dbh}), 1, "the transaction is opened by the master before the fork");
+    QBitcoin::ORM::db_pool_release($taken);
+    is(in_transaction($taken->{dbh}), 0, "and is closed if the fork failed");
+    is(in_transaction(QBitcoin::ORM::dbh), 0, "the master connection is not in a transaction");
+}
 
 # The same server connection is lent again, without reconnect
 my $third = run_child();

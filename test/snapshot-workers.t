@@ -341,6 +341,17 @@ is(scalar(QBitcoin::Fork->workers), 0, "the dead worker is forgotten");
 my $pid9 = rpc("ping")->{result}->{pid};
 ok($pid9 != $pid8 && $pid9 != $$, "the next request gets a new worker");
 
+# --- The worker cannot open its database snapshot ---
+
+$fork_mock->mock('db_snapshot_begin', sub { die "test database error\n" });
+$fork_mock->mock('Errf', sub {});
+$STATE = "e";
+is(rpc("ping")->{result}->{pid}, $$, "request is processed inline when the worker failed to open the database snapshot");
+is(scalar(QBitcoin::Fork->workers), 0, "there is no such worker");
+$fork_mock->unmock($_) foreach qw(db_snapshot_begin Errf);
+my $pid10 = rpc("ping")->{result}->{pid};
+ok($pid10 != $pid9 && $pid10 != $$, "the next request gets a worker");
+
 # --- Fork is disabled ---
 
 $config->{fork_requests} = 0;
