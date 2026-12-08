@@ -579,12 +579,12 @@ sub main_loop {
                 }
             }
             if ($connection->protocol->can('timeout')) {
-                my $peer_timeout = $connection->protocol->timeout($time);
+                my $peer_timeout = $connection->protocol->timeout($time); # 0 if it is over, undef if there is no time limit now
                 if ($peer_timeout) {
                     # The moment, not the remaining time: it is used on the next pass, before its select()
                     $timeout_at = $time + $peer_timeout if !defined($timeout_at) || $timeout_at > $time + $peer_timeout;
                 }
-                else {
+                elsif (defined($peer_timeout)) {
                     Noticef("%s peer %s timeout", $connection->type, $connection->ip);
                     $connection->failed();
                     next;

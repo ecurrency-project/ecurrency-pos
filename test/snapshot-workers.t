@@ -225,7 +225,7 @@ $config->{snapshot_max_age} = 60;
 
 my $slow = rpc_request("getblockcount");
 ok($slow->{connection}->protocol->in_worker, "the client of a long request waits for the worker");
-ok($slow->{connection}->protocol->timeout(time() + 3600), "and is not timed out meanwhile");
+ok(!defined($slow->{connection}->protocol->timeout(time() + 3600)), "and has no time limit meanwhile");
 my $started = Time::HiRes::time();
 $res = rpc("ping");
 ok($res->{result}->{pid} != $pid5 && $res->{result}->{pid} != $$, "another worker is forked while the first one is busy");
@@ -237,7 +237,7 @@ is(scalar(QBitcoin::Fork->workers), 2, "the idle worker took the second long req
 my $waiting = rpc_request("ping");
 is(QBitcoin::Fork->queued, 1, "the request waits when all the workers are busy");
 ok($waiting->{connection}->protocol->in_worker, "its client waits for a worker");
-ok($waiting->{connection}->protocol->timeout(time() + 3600), "and is not timed out meanwhile");
+ok(!defined($waiting->{connection}->protocol->timeout(time() + 3600)), "and has no time limit meanwhile");
 is(response($slow)->{result}->{pid}, $pid5, "the long request is answered by its worker");
 $res = response($waiting);
 ok($res->{result}->{pid} && $res->{result}->{pid} != $$, "the waiting request is processed by a worker, not by the master");
