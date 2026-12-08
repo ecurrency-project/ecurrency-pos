@@ -11,7 +11,9 @@ use QBitcoin::ORM qw(dbh);
 our @EXPORT_OK = qw(dbh);
 
 $config->{dbi} = "sqlite";
-$config->{dsn} = "DBI:SQLite::memory:";
+# A test which forks request handlers sets a database file before loading this module:
+# a child opens its own connection, and an in-memory database is not shared with it
+$config->{dsn} //= "DBI:SQLite::memory:";
 
 my $schema = "$Bin/../db/qbitcoin.sql";
 

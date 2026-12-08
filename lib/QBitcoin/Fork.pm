@@ -6,7 +6,9 @@ use strict;
 # (large address history, post-quantum signing, ...) does not block the main loop.
 # fork() gives the child a copy-on-write snapshot of the whole in-memory state
 # (block pool, mempool, TXO cache), so the child sees a consistent point-in-time
-# view without any locking.
+# view without any locking. The rest of the state is in the database, and the child
+# reads it in a snapshot transaction opened at the fork (see QBitcoin::ORM), so the
+# master may go on writing there.
 # fork() itself is not cheap: its price (page tables copy, then a page fault in the
 # master for each page it writes to) grows with the size of the master and for a short
 # request is many times the request. So a child is not forked per request: it is
@@ -29,7 +31,7 @@ use Time::HiRes;
 use QBitcoin::Const;
 use QBitcoin::Config;
 use QBitcoin::Log;
-use QBitcoin::ORM qw(db_pool_take db_pool_loaned db_pool_release db_pool_returned db_pool_maintain db_pool_close reset_dbh_after_fork disconnect_dbh);
+use QBitcoin::ORM qw(db_pool_take db_pool_loaned db_pool_release db_pool_returned db_pool_maintain db_pool_close reset_dbh_after_fork disconnect_dbh db_snapshot_begin db_snapshot_end);
 use QBitcoin::ConnectionList;
 use QBitcoin::Password::Throttle qw(throttle_key throttle_failure);
 
@@ -169,7 +171,8 @@ sub _start_worker {
         return undef;
     }
     my $signature = _signature();
-    # Reserve the connection before fork(): the master must know which one belongs to the child
+    # Reserve the connection before fork(): the master must know which one belongs to the child.
+    # The connection comes with the database snapshot of the child already opened on it
     my $db_entry = db_pool_take();
     my $pid = fork();
     if (!defined $pid) {
@@ -179,8 +182,18 @@ sub _start_worker {
     }
     if ($pid) {
         close($child_sock);
-        db_pool_loaned($db_entry, $pid) if $db_entry;
-        # The master must never wait for a worker, see QBitcoin::Connection::socket_set_blocking
+        if ($db_entry) {
+            db_pool_loaned($db_entry, $pid);
+        }
+        elsif (!_wait_ready($sock)) {
+            # Nothing was lent to the child, and it has exited: no callback is needed
+            Warningf("Request handler %u failed to open its database snapshot, process request inline", $pid);
+            close($sock);
+            my $res;
+            do { $res = waitpid($pid, 0) } while $res == -1 && $! == EINTR;
+            return undef;
+        }
+        # From now on the master never waits for the worker, see QBitcoin::Connection::socket_set_blocking
         $sock->blocking(0);
         __PACKAGE__->register_worker($pid, \&db_pool_returned);
         return $WORKERS{$pid} = {
@@ -206,7 +219,29 @@ sub _start_worker {
     # and use the connection lent to us from the master's pool (if there was a free one,
     # otherwise the first query in the child opens a fresh connection)
     reset_dbh_after_fork($db_entry);
+    if (!$db_entry) {
+        # No connection from the pool (it is empty, or the database is not a server):
+        # open the snapshot on our own one. The master waits for it and writes nothing
+        # to the database meanwhile, so this is the snapshot of the moment of the fork
+        if (!eval { db_snapshot_begin(); 1 }) {
+            Errf("Request handler cannot open database snapshot: %s", ($@ // "") =~ s/\s+$//r);
+            POSIX::_exit(1);
+        }
+        _write_all($child_sock, "\x01")
+            or POSIX::_exit(1);
+    }
     _worker_loop($child_sock, ref($connection)); # never returns
+}
+
+# In the master, the socket is still blocking: wait until the new worker has opened its
+# database snapshot. This is the only place where the master waits for a worker, and the
+# wait is a start of the child and a few database statements, the same kind of delay as
+# a statement of the master itself. Returns false if the worker has exited instead
+sub _wait_ready {
+    my ($sock) = @_;
+    my $n;
+    do { $n = sysread($sock, my $ready, 1) } while !defined($n) && $! == EINTR;
+    return $n ? 1 : 0;
 }
 
 # In a child: plain close of our copies of the descriptors; shutdown() would act on the
@@ -248,7 +283,9 @@ sub _worker_loop {
     # lent from the master's pool is marked InactiveDestroy and is left open: the master
     # keeps its own descriptor of the same socket, so closing ours on exit is invisible
     # to the server, and the master lends the connection to the next child. With non-zero
-    # exit status the master drops the lent connection instead
+    # exit status the master drops the lent connection instead. The connection returns
+    # without the snapshot transaction, and one which failed to close it does not return
+    $status = 1 if !$status && !eval { db_snapshot_end(); 1 };
     disconnect_dbh();
     POSIX::_exit($status);
 }
