@@ -10,6 +10,7 @@ const COLORS: Record<string, TagProps['color']> = {
     coinbase: 'blue',
     stake: 'cyan',
     tokens: 'purple',
+    tokens_clawback: 'magenta',
     slashing: 'error',
     burn: 'warning',
     downgrade: 'gold',

@@ -5,6 +5,7 @@ export type TxType =
     | 'stake'
     | 'coinbase'
     | 'tokens'
+    | 'tokens_clawback'
     | 'slashing'
     | 'burn'
     | 'downgrade'
@@ -36,6 +37,7 @@ const LABELS: Record<TxType, string> = {
     stake: 'Stake',
     coinbase: 'Coinbase',
     tokens: 'Tokens',
+    tokens_clawback: 'Tokens clawback',
     slashing: 'Slashing',
     burn: 'Burn',
     downgrade: 'Downgrade',
@@ -63,7 +65,7 @@ export const txAmountRowLabel = (type?: string): string =>
 
 export const hasFeeRate = (type?: string): boolean => {
     const type_ = known(type);
-    return type_ === undefined || type_ === 'standard' || type_ === 'stake' || type_ === 'tokens';
+    return type_ === undefined || type_ === 'standard' || type_ === 'stake' || type_ === 'tokens' || type_ === 'tokens_clawback';
 };
 
 export const isDowngradeInfo = (info: DowngradeInfo | BurnInfo): info is DowngradeInfo =>

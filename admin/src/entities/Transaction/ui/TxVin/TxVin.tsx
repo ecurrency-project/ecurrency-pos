@@ -36,6 +36,10 @@ export const TxVin = memo(function TxVin(props: TransactionVinProps) {
 
     const isHighlighted = highlightAddress && vin.prevout?.scripthash_address === highlightAddress;
 
+    // An input of a clawback transaction without signatures is spent by the token permission:
+    // the transaction has no redeem script for it, though the node may know the script of its address
+    const isClawedBack = txType === 'tokens_clawback' && (!vin.siglist || vin.siglist.length === 0);
+
     const wrapper = (children: ReactNode, description: ReactNode) => (
         <div className={classNames(cls.TransactionVin, className, { [cls.highlighted]: isHighlighted })}>
             <div className={cls.header}>
@@ -144,7 +148,7 @@ export const TxVin = memo(function TxVin(props: TransactionVinProps) {
                 <div className="mono">{vin.inner_redeemscript_asm}</div>
             </div>}
 
-            {vin.redeem_script && <div className={cls.vinBodyRow}>
+            {vin.redeem_script && !isClawedBack && <div className={cls.vinBodyRow}>
                 <div>Redeem script</div>
                 <div>{vin.redeem_script}</div>
             </div>}
@@ -158,6 +162,13 @@ export const TxVin = memo(function TxVin(props: TransactionVinProps) {
                 <div className={cls.vinBodyRow}>
                     <div>Signature</div>
                     <div>Spent without a signature (slashing evidence)</div>
+                </div>
+            }
+
+            {isClawedBack &&
+                <div className={cls.vinBodyRow}>
+                    <div>Signature</div>
+                    <div>Spent without a signature (clawed back by the token permission)</div>
                 </div>
             }
 
