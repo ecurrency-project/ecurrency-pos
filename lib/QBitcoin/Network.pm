@@ -402,9 +402,8 @@ sub main_loop {
                 or next;
             my ($remote_port, $peer_addr) = sockaddr_to_ip_port($peerinfo);
             my $peer_ip = ip_str($peer_addr);
-            my $rpc_connections = grep { $_->type_id == PROTOCOL_RPC } QBitcoin::ConnectionList->list();
-            if ($rpc_connections >= ($config->{max_rpc_connections} // MAX_RPC_CONNECTIONS)) {
-                Warningf("Too many RPC connections (%u), reject from %s", $rpc_connections, $peer_ip);
+            my $overloaded = api_connection_slot(PROTOCOL_RPC, $config->{max_rpc_connections} // MAX_RPC_CONNECTIONS, $peer_ip);
+            if (!defined $overloaded) {
                 close($new_socket);
             }
             else {
@@ -425,6 +424,7 @@ sub main_loop {
                     my_addr    => $my_addr,
                     direction  => DIR_IN,
                 );
+                $connection->protocol->overloaded = $overloaded;
                 $connection->protocol->startup();
                 push @connections, $connection;
             }
@@ -434,9 +434,8 @@ sub main_loop {
                 or next;
             my ($remote_port, $peer_addr) = sockaddr_to_ip_port($peerinfo);
             my $peer_ip = ip_str($peer_addr);
-            my $rest_connections = grep { $_->type_id == PROTOCOL_REST } QBitcoin::ConnectionList->list();
-            if ($rest_connections >= ($config->{max_rest_connections} // MAX_REST_CONNECTIONS)) {
-                Warningf("Too many REST connections (%u), reject from %s", $rest_connections, $peer_ip);
+            my $overloaded = api_connection_slot(PROTOCOL_REST, $config->{max_rest_connections} // MAX_REST_CONNECTIONS, $peer_ip);
+            if (!defined $overloaded) {
                 close($new_socket);
             }
             else {
@@ -457,6 +456,7 @@ sub main_loop {
                     my_addr    => $my_addr,
                     direction  => DIR_IN,
                 );
+                $connection->protocol->overloaded = $overloaded;
                 $connection->protocol->startup();
                 push @connections, $connection;
             }
@@ -610,6 +610,28 @@ sub state_signature {
         blockchain_synced() ? 1 : 0,
         mempool_synced() ? 1 : 0,
     );
+}
+
+# What to do with a new RPC or REST connection. Returns 0 if it is to be served, 1 if
+# there are $limit clients being served already: then the connection is accepted only
+# to read the request and to answer that the node is overloaded (see
+# QBitcoin::HTTP::receive), so the client knows the reason and may retry later. The
+# number of such connections has the same limit; over it undef is returned, and the
+# connection is just closed
+sub api_connection_slot {
+    my ($type_id, $limit, $peer_ip) = @_;
+    my ($served, $refused) = (0, 0);
+    foreach my $connection (grep { $_->type_id == $type_id } QBitcoin::ConnectionList->list()) {
+        $connection->protocol->overloaded ? $refused++ : $served++;
+    }
+    return 0 if $served < $limit;
+    my $type = PROTOCOL2NAME->{$type_id};
+    if ($refused < $limit) {
+        Warningf("Too many %s connections (%u), refuse the request from %s", $type, $served, $peer_ip);
+        return 1;
+    }
+    Warningf("Too many %s connections (%u and %u being refused), reject from %s", $type, $served, $refused, $peer_ip);
+    return undef;
 }
 
 # accept() on a listening socket reported readable by select(). Returns the packed peer

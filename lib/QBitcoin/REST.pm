@@ -704,6 +704,12 @@ sub response_error {
     return $self->http_response(500, $message, $result);
 }
 
+sub response_overloaded {
+    my $self = shift;
+    $self->cors(1); # a browser must be able to read the reason too
+    return $self->http_response(503, "Service Unavailable", "Server is overloaded");
+}
+
 sub validate_address {
     defined($_[0]) && $_[0] =~ ADDRESS_RE;
 }

@@ -27,6 +27,7 @@ use constant ATTR => qw(
     connection
     id
     in_worker
+    overloaded
 );
 
 mk_accessors(ATTR);
@@ -61,6 +62,12 @@ sub receive {
     return 0 if defined($length) && length($http_request->content) < $length;
     my $request = $self->connection->recvbuf;
     $self->connection->recvbuf = "";
+    if ($self->overloaded) {
+        # The connection is over the limit and was accepted only for this answer, see
+        # QBitcoin::Network::api_connection_slot(). It is given after the request is read:
+        # closing a socket with unread data may destroy the response on its way to the client
+        return $self->response_overloaded;
+    }
     if ($self->request_is_read_only($http_request)) {
         if (QBitcoin::Fork->dispatch($self->connection, $request)) {
             # A snapshot worker processes the request, now or when one is free,

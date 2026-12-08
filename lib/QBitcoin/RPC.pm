@@ -134,6 +134,13 @@ sub response_error {
     return $self->http_response($http_code, $message, { error => { code => $code, message => $message }, result => $result });
 }
 
+# The http status bitcoind gives when its work queue is full
+sub response_overloaded {
+    my $self = shift;
+    my $message = "Server is overloaded";
+    return $self->http_response(503, "Service Unavailable", { error => { code => ERR_MISC, message => $message }, result => undef });
+}
+
 sub response_ok {
     my $self = shift;
     my ($result, $warning) = @_; # both optional, undef by default
