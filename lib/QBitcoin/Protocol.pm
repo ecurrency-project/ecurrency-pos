@@ -632,7 +632,7 @@ sub cmd_blocks {
                 $self->syncing(1);
             }
             else {
-                $self->request_new_block();
+                $self->request_new_block(undef, $block);
             }
         }
         elsif ($block->weight < $self->has_weight) {
@@ -809,6 +809,7 @@ sub request_new_block {
         # is not requested again before that.
         # The announced block ($hash) is requested anyway only if the blockchain is synced: a batch request
         # does not depend on it, and the next batch will be requested when the received one is processed
+        my $branch = $received; # the next batch is requested from the top of the received branch
         $received //= $best_block;
         if ($received && (!$hash || !blockchain_synced())) {
             foreach my $descendant (grep { $_->is_pending } $received->descendants) {
@@ -825,7 +826,7 @@ sub request_new_block {
                 $self->send_message("sendblock", $hash // ZERO_HASH);
             }
             else {
-                $self->request_blocks();
+                $self->request_blocks(undef, $branch);
             }
             $self->syncing(1);
         }
@@ -843,10 +844,15 @@ sub request_new_block {
     }
 }
 
-# Request batch of blocks using locators (hashes of our blocks in the best branch)
+# Request batch of blocks using locators (hashes of our blocks in the best branch).
+# $branch is the top of the connected part of a branch being received from the peer; if it is not
+# in our best branch, the hashes of its blocks go before ours, so the next batch continues the branch
+# instead of going down from our best block to the fork point again. The top alone is not enough:
+# the last blocks of the peer may be replaced since, then a lower locator of the branch matches
 sub request_blocks {
     my $self = shift;
-    my ($top_time) = @_;
+    my ($top_time, $branch) = @_;
+    my @branch_blocks = $branch ? branch_locator_blocks($branch) : ();
     my $low_time = $top_time // 0;
     $top_time ||= time();
     my @blocks;
@@ -884,11 +890,37 @@ sub request_blocks {
             $low_height = $blocks[-1]->height;
         }
         Debugf("Request batch blocks before time %u, locators height %u .. %u", $low_time, $low_height, $top_height);
+        if (@branch_blocks) {
+            Debugf("Locators of the received branch height %u .. %u", $branch_blocks[-1]->height, $branch_blocks[0]->height);
+            unshift @locators, map { $_->hash } @branch_blocks;
+        }
     }
     else {
         Debugf("Request batch blocks before time %u", $low_time);
     }
     $self->send_message("getblks", pack("Vv", $low_time, scalar(@locators)) . join("", @locators));
+}
+
+# Blocks of the branch ended with $block down to the fork point with our best branch (exclusive),
+# selected as the locators of our best branch are: 10 last blocks, then with the step increasing
+# from 4 to BLOCK_LOCATOR_INTERVAL, at most 42 blocks
+sub branch_locator_blocks {
+    my ($block) = @_;
+    my @blocks;
+    my $step = 1;
+    my $next_height = $block->height;
+    for (my $bl = $block; $bl && @blocks < 42; $bl = $bl->prev_block) {
+        my $best_block = QBitcoin::Block->best_block($bl->height);
+        last if $best_block && $best_block->hash eq $bl->hash;
+        next if $bl->height > $next_height;
+        push @blocks, $bl;
+        if (@blocks >= 10) {
+            $step = @blocks == 10 ? 4 : $step * 2;
+            $step = BLOCK_LOCATOR_INTERVAL if $step > BLOCK_LOCATOR_INTERVAL;
+        }
+        $next_height = $bl->height - $step;
+    }
+    return @blocks;
 }
 
 sub cmd_getblks {
