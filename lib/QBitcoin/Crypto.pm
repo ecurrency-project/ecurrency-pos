@@ -31,6 +31,7 @@ use constant CRYPTO_MODULE => {
     &CRYPT_ALGO_ECDSA   => 'ECDSA::secp256k1',
     &CRYPT_ALGO_SCHNORR => 'Schnorr::secp256k1',
     &CRYPT_ALGO_FALCON  => 'PQ::Falcon512',
+    &CRYPT_ALGO_SLHDSA  => 'PQ::SLHDSA_SHA2_128s',
 };
 
 sub _crypto_module {

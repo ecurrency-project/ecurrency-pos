@@ -22,7 +22,7 @@ RUN apk add --no-cache \
     cmake samurai linux-headers
 
 # Build and install liboqs from source (no apk package available)
-# Only Falcon-512 is used; the other algorithms are the ones the Crypt::Liboqs::Sign tests require
+# Only Falcon-512 and SLH-DSA-SHA2-128s are used; the other algorithms are the ones the Crypt::Liboqs::Sign tests require
 # RUN ln -s -f /usr/bin/clang /usr/bin/cc
 RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs \
     && cmake -GNinja -S /tmp/liboqs -B /tmp/liboqs/build \
@@ -31,7 +31,7 @@ RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/lib
         -DCMAKE_C_COMPILER=clang \
         -DCMAKE_BUILD_TYPE=Release \
         -DOQS_BUILD_ONLY_LIB=ON \
-        -DOQS_MINIMAL_BUILD="SIG_falcon_512;SIG_falcon_1024;SIG_ml_dsa_44;SIG_ml_dsa_65;SIG_ml_dsa_87" \
+        -DOQS_MINIMAL_BUILD="SIG_falcon_512;SIG_falcon_1024;SIG_ml_dsa_44;SIG_ml_dsa_65;SIG_ml_dsa_87;SIG_slh_dsa_pure_sha2_128s" \
     && ninja -C /tmp/liboqs/build \
     && ninja -C /tmp/liboqs/build install/strip \
     && rm -rf /tmp/liboqs

@@ -1287,7 +1287,7 @@ stored in plaintext and the command warns about it.
 
 Arguments:
 1. privkey        (string, required) The private key (see dumpprivkey)
-2. address_type   (string, optional, default="ecdsa") The address type. Options are "ecdsa", "schnorr", "falcon".
+2. address_type   (string, optional, default="ecdsa") The address type. Options are "ecdsa", "schnorr", "falcon", "slhdsa".
 
 Result:
 null    (json null)
@@ -1410,7 +1410,7 @@ When the wallet private keys are encrypted the wallet must be unlocked first
 (see walletunlock); the new key is stored encrypted.
 
 Arguments:
-1. address_type    (string, optional, default="ecdsa") The key type. Options are "ecdsa", "schnorr", "falcon".
+1. address_type    (string, optional, default="ecdsa") The key type. Options are "ecdsa", "schnorr", "falcon", "slhdsa".
 
 Result:
 {
@@ -1448,7 +1448,7 @@ found by rescandelegations (see the accept_delegations config option).
 
 Arguments:
 1. privkey        (string, required) The staking private key (an ordinary WIF)
-2. address_type   (string, optional, default from the key) The key type. Options are "ecdsa", "schnorr", "falcon".
+2. address_type   (string, optional, default from the key) The key type. Options are "ecdsa", "schnorr", "falcon", "slhdsa".
 
 Result:
 {
@@ -2371,7 +2371,7 @@ delegate you trust to operate a single node - the covenant does not protect
 against this, only reputation does.
 
 Arguments:
-1. address_type          (string, optional, default="ecdsa") The address type to use. Options are "ecdsa", "schnorr", "falcon".
+1. address_type          (string, optional, default="ecdsa") The address type to use. Options are "ecdsa", "schnorr", "falcon", "slhdsa".
 2. delegate_pubkeyhash   (string, optional) The delegate staking pubkeyhash for a delegated-staking address
 
 Result:

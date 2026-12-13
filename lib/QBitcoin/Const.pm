@@ -133,10 +133,11 @@ use constant TX_TYPES_CONST => {
 };
 
 use constant CRYPT_ALGO => {
-    # 1..127 for pre-quantum (ECC), 129..255 for post-quantum (Lattice)
+    # 1..127 for pre-quantum (ECC), 129..255 for post-quantum (lattice or hash based)
     CRYPT_ALGO_ECDSA   => 1,
     CRYPT_ALGO_SCHNORR => 2,
     CRYPT_ALGO_FALCON  => 129,
+    CRYPT_ALGO_SLHDSA  => 130, # SLH-DSA-SHA2-128s
 };
 use constant CRYPT_ALGO_POSTQUANTUM => 0x80; # bit-flag
 
