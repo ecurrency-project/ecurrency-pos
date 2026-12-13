@@ -1109,11 +1109,19 @@ sub cmd_pong {
     }
     if ($self->last_cmd_ping && $data eq pack("Q", $self->last_cmd_ping)) {
         # There were no received messages since last our "ping" sent, so it's not syncing state
-        if ($self->syncing) {
+        my $syncing = $self->syncing;
+        if ($syncing) {
             Infof("%s peer %s is in syncing state but no data receiving, reset syncing", $self->type, $self->peer->id);
             $self->syncing(0);
         }
         $self->drop_pending();
+        # The peer will not answer the request we waited for (it has no such block or transaction anymore).
+        # If it still has more weight than we have, request its best block as on its announce, without waiting
+        # for the next one: till then the branch received from the peer would not be protected by its
+        # syncing state and could be dropped on our next block (see QBitcoin::Block::want_cleanup_branch)
+        if ($syncing && !$self->wait_btc_sync && ($self->has_weight // -1) > QBitcoin::Block->best_weight) {
+            $self->request_new_block($self->best_block_hash);
+        }
     }
     $self->last_cmd_ping = undef;
     return 0;
