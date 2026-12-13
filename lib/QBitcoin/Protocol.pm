@@ -532,6 +532,7 @@ sub cmd_blocks {
     my $num_blocks = unpack("C", $data->get(1));
     my $block;
     my $got_new;
+    my $tx_requested; # the transactions of some blocks of the batch are requested from the peer
     foreach my $num (1 .. $num_blocks) {
         my $prev_block = $block;
         $block = QBitcoin::Block->deserialize($data);
@@ -575,6 +576,7 @@ sub cmd_blocks {
                 # some of ancestor blocks are pending tx?
                 $block->load_transactions();
                 $block->request_pending_tx($self);
+                $tx_requested = 1 if $block->pending_tx;
                 $block->add_pending_block();
                 $got_new++;
                 next;
@@ -586,6 +588,7 @@ sub cmd_blocks {
                     $block->hash_str, $block->hash_str($block->prev_hash));
                 $block->load_transactions();
                 $block->request_pending_tx($self);
+                $tx_requested = 1 if $block->pending_tx;
                 $block->add_pending_block();
                 next;
             }
@@ -601,6 +604,7 @@ sub cmd_blocks {
         $block->load_transactions();
         if ($block->pending_tx) {
             $self->request_tx($block->pending_tx);
+            $tx_requested = 1;
             $block->add_as_descendant();
         }
         else {
@@ -616,8 +620,11 @@ sub cmd_blocks {
         }
         $got_new++;
     }
-    $self->syncing(0);
-    # Do not request new blocks if we already have pending block
+    # Do not request new blocks if we already have pending block.
+    # If the batch waits for the transactions requested from the peer, the peer remains in the syncing
+    # state: the next batch is requested when the last block of this one is received (see process_tx),
+    # and an announce of a new block must not start one more request of the same blocks meanwhile
+    $self->syncing($tx_requested && $block && $block->is_pending ? 1 : 0);
     if ($block && !$block->is_pending) {
         if ($got_new) {
             if ($num_blocks == BLOCKS_IN_BATCH && $block->time + FORCE_BLOCKS * BLOCK_INTERVAL < timeslot(time())) {
