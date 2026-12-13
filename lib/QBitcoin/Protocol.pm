@@ -978,9 +978,12 @@ sub cmd_getblks {
                     $new_block = $prev_block;
                 }
                 if (!$block) {
-                    $block = QBitcoin::Block->find(time => { '<=' => $low_time }, -sortby => 'height DESC', -limit => 1);
+                    # Sorted by time, not by height: the order is the same (the stored blocks are our best
+                    # branch, each block is in a later timeslot than its ancestor), but the sort by height
+                    # makes mysql scan the table by the primary key instead of the range of the time index
+                    $block = QBitcoin::Block->find(time => { '<=' => $low_time }, -sortby => 'time DESC', -limit => 1);
                     if (!$new_block || !$block || $new_block->height != $block->height+1) {
-                        $new_block = QBitcoin::Block->find(time => { '>' => $low_time }, -sortby => 'height ASC', -limit => 1);
+                        $new_block = QBitcoin::Block->find(time => { '>' => $low_time }, -sortby => 'time ASC', -limit => 1);
                     }
                 }
                 push @blocks, $block if $block;
