@@ -679,16 +679,15 @@ sub _generate {
         $stake_tx->process_pending();
         # Our own stake transaction needs no delivery, it is for any pending block which waits for it
         QBitcoin::Block->stake_delivered($stake_tx->hash);
-        if (defined(my $height = QBitcoin::Block->recv_pending_tx($stake_tx))) {
+        if (defined(my $block = QBitcoin::Block->recv_pending_tx($stake_tx))) {
             # A pending peer block references this stake's hash: the stake is out (or at
             # least its hash is), so its commitment must stand whatever happens below
             $stake_private = 0;
             Infof("Generated stake tx %s is pending by a block, process it and skip new block generation", $stake_tx->hash_str);
-            if ($height != -1) {
-                my $block = QBitcoin::Block->best_block($height);
+            if (ref($block)) {
                 if (my $connection = $block->received_from) {
                     $connection->syncing(0);
-                    $connection->request_new_block();
+                    $connection->request_new_block(undef, $block);
                 }
                 return;
             }

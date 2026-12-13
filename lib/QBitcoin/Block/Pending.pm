@@ -179,10 +179,12 @@ sub stake_delivered {
     return $delivered;
 }
 
+# Returns the last block received with this transaction (the top of the chain of pending blocks
+# processed after it), undef if no block is received, -1 if the block is incorrect
 sub recv_pending_tx {
     my $class = shift;
     my ($tx) = @_;
-    my $height;
+    my $received;
     if (my $blocks = $PENDING_TX_BLOCK{$tx->hash}) {
         # A stake transaction is taken only by the blocks it was delivered for,
         # the others go on waiting for their own delivery
@@ -204,7 +206,7 @@ sub recv_pending_tx {
                 $block->compact_tx();
                 if ($block->receive() == 0) {
                     $block = $block->process_pending($tx->received_from);
-                    $height = $block->height if !defined($height) || $height < $block->height;
+                    $received = $block if !$received || $received->height < $block->height;
                 }
                 else {
                     $block->drop_pending();
@@ -213,7 +215,7 @@ sub recv_pending_tx {
             }
         }
     }
-    return $height;
+    return $received;
 }
 
 sub load_transactions {

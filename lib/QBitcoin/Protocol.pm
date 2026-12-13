@@ -428,11 +428,11 @@ sub cmd_block {
         $self->syncing(0);
         return 0;
     }
-    if (QBitcoin::Block->block_pool($block->hash)) {
+    if (my $known_block = QBitcoin::Block->block_pool($block->hash)) {
         Debugf("Received block %s already in block_pool", $block->hash_str);
         $self->syncing(0);
         if ($block->prev_hash) {
-            $self->request_new_block();
+            $self->request_new_block(undef, $known_block);
         }
         else {
             # The block is alternative valid genesis block (no GENESIS_HASH, regtest?)
@@ -503,7 +503,7 @@ sub cmd_block {
         $block->compact_tx();
         if ($block->receive() == 0) {
             $block = $block->process_pending($self);
-            $self->request_new_block();
+            $self->request_new_block(undef, $block);
             return 0;
         }
         else {
@@ -667,11 +667,11 @@ sub cmd_tx {
         if (my $known = QBitcoin::Transaction->get_by_hash($tx->hash)) {
             # It is already known as the stake transaction of another block and is delivered for this one
             $known->add_to_cache() unless $known->is_cached;
-            if (defined(my $height = QBitcoin::Block->recv_pending_tx($known))) {
-                return -1 if $height == -1;
+            if (defined(my $block = QBitcoin::Block->recv_pending_tx($known))) {
+                return -1 if !ref($block);
                 # The block is received, request the next ones as in process_tx()
                 $self->syncing(0);
-                $self->request_new_block();
+                $self->request_new_block(undef, $block);
             }
             return 0;
         }
@@ -710,13 +710,14 @@ sub process_tx {
         $self->abort("bad_tx_data");
         return -1;
     }
-    if (defined(my $height = QBitcoin::Block->recv_pending_tx($tx))) {
-        return -1 if $height == -1;
+    if (defined(my $block = QBitcoin::Block->recv_pending_tx($tx))) {
+        return -1 if !ref($block);
         # We've got new block on receive this tx, so we should request new blocks as after usual block receiving
         # It may be the way for set blockchain_synced(1) if it was the best block
-        # But it can produce many unneeded "sendblock" or "getblks" requests, see comment in request_new_block() about it
+        # The peer remains in the syncing state while the next pending block waits for its transactions,
+        # see comment in request_new_block() about it
         $self->syncing(0);
-        $self->request_new_block();
+        $self->request_new_block(undef, $block);
     }
     if ($tx->fee >= 0) {
         if (blockchain_synced() && mempool_synced()) {
@@ -760,21 +761,27 @@ sub continue_pending_branch {
     }
     $bottom->prev_hash
         or return;
+    # What the bottom block waits for was requested from the peer when the block was received from it,
+    # and the block received once more is not a reason to repeat the request: each response would
+    # bring one more request, so a second walk down the same branch would never end.
+    # The peer is still asked for the ancestor, so it remains in the syncing state
     if ($bottom->pending_tx
         && (QBitcoin::Block->block_pool($bottom->prev_hash) || QBitcoin::Block->find(hash => $bottom->prev_hash))) {
         # The ancestor is already known, the bottom block waits only for its transactions
-        $self->request_tx($bottom->pending_tx);
-        $bottom->{pending_tx_requested} = $self;
+        my $asked = $bottom->{pending_tx_requested} // $owner;
+        $bottom->request_pending_tx($self) if !$asked || $asked != $self;
     }
     else {
-        $self->send_message("sendblock", $bottom->prev_hash);
+        $self->send_message("sendblock", $bottom->prev_hash) if !$owner || $owner != $self;
         $self->syncing(1);
     }
 }
 
+# $hash is the block announced by the peer; $received is the block just received from the peer,
+# the top of the connected part of its branch, our best block if not set
 sub request_new_block {
     my $self = shift;
-    my ($hash) = @_;
+    my ($hash, $received) = @_;
 
     if ($self->wait_btc_sync) {
         return;
@@ -788,11 +795,17 @@ sub request_new_block {
         my $best_weight = $best_block ? $best_block->weight : -1;
         # Do not request block(s) if we have block pending for tx with more weight from the same peer,
         # simple set $self->syncing(1) in this case to avoid many unneeded blocks requests in initial synchronization.
+        # The pending block is the next one after the received block, which is not our best block
+        # while a branch with less weight than ours is being connected: the peer remains in the syncing
+        # state until the last pending block of the branch is received, so the connected part of the
+        # branch is kept (see QBitcoin::Block::want_cleanup_branch), and the best block of the peer
+        # is not requested again before that.
         # The announced block ($hash) is requested anyway only if the blockchain is synced: a batch request
         # does not depend on it, and the next batch will be requested when the received one is processed
-        if ($best_block && (!$hash || !blockchain_synced())) {
-            foreach my $descendant ($best_block->descendants) {
-                if ($descendant->received_from && $descendant->received_from->peer->id eq $self->peer->id) {
+        $received //= $best_block;
+        if ($received && (!$hash || !blockchain_synced())) {
+            foreach my $descendant (grep { $_->is_pending } $received->descendants) {
+                if (grep { $_ && $_->peer->id eq $self->peer->id } $descendant->received_from, $descendant->{pending_tx_requested}) {
                     $self->syncing(1);
                     return;
                 }
