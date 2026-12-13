@@ -349,7 +349,7 @@ sub receive {
         my $self_branch = 0;
         if ($old_height < $self->height) {
             for (my $bl = $old_best; $bl; $bl = $bl->next_block) {
-                if (!$bl->received_from && $bl->transactions && $bl->transactions->[0]->is_stake) {
+                if (!$bl->received_from && @{$bl->transactions} && $bl->transactions->[0]->is_stake) {
                     $self_branch = 1;
                     last;
                 }
