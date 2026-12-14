@@ -8,6 +8,7 @@ my $GENERATED_TIME;
 my $GENERATE_LEVEL;
 my $GENERATE_ENABLED;  # runtime block-generation flag; initialized from the config at startup, togglable via RPC/REST
 my ($GEN_SLOT, $GEN_AT); # memoized randomized in-slot generation moment
+my $GENERATION_END;     # wall-clock moment the last block generation has ended
 my $START_SLOT;        # timeslot the node started generating in; never (re)stake it or earlier
 my %PUBLISHED_STAKE;   # $timeslot => { $utxo_key => $stake_tx_hash } — stakes we have committed/published
 
@@ -43,21 +44,44 @@ sub generate_enabled {
     return $GENERATE_ENABLED;
 }
 
+# The wall-clock moment the last block generation has ended, i.e. the node has returned to
+# the network: while a block is being generated the node neither reads nor answers
+sub generation_end {
+    my $class = shift;
+    $GENERATION_END = $_[0] if @_;
+    return $GENERATION_END;
+}
+
 # The wall-clock moment within $timeslot at which we should produce our block. A fresh
-# random delay BLOCK_INTERVAL*(1 - sqrt(rand)) after the slot start, chosen once per
-# slot: small delays are most likely, the very end of the slot is very unlikely. The
+# random delay (1 - sqrt(rand)) of the time we have in the slot, chosen once per slot:
+# small delays are most likely, the very end of the slot is very unlikely. The
 # delay makes our timing unpredictable and lets us wait for peers' blocks / more
 # transactions before committing our single per-slot stake. Local policy only, not
 # consensus, so plain rand() is fine and the value must NOT be reproducible.
+# The delay is the time we listen to the network before the block, so it is counted from
+# the slot start only if we were listening then. When the previous generation has run
+# into this slot the node was deaf till its end, and the delay is counted from that
+# moment, within the rest of the slot. Otherwise a node whose generation takes longer
+# than the slot would start the next one at once, again and again, never getting the
+# blocks made by the others meanwhile, and would stay on a branch of its own.
+# When that generation has ended in the second half of the slot, the rest of the slot is
+# too short for this (a block takes two exchanges with a peer, a branch takes more), so
+# no block is produced in this slot: returns undef, and the node listens till the next one.
 sub gen_time {
     my $class = shift;
     my ($timeslot) = @_;
     if (!defined($GEN_SLOT) || $GEN_SLOT != $timeslot) {
         $GEN_SLOT = $timeslot;
-        my $delay = BLOCK_INTERVAL * (1 - sqrt(rand()));
-        # keep strictly inside the slot so the block's timeslot stays $timeslot
-        $delay = BLOCK_INTERVAL - 0.001 if $delay >= BLOCK_INTERVAL;
-        $GEN_AT = $timeslot + $delay;
+        my $slot_end = $timeslot + BLOCK_INTERVAL;
+        my $from = defined($GENERATION_END) && $GENERATION_END > $timeslot ? $GENERATION_END : $timeslot;
+        if ($from > $timeslot + BLOCK_INTERVAL / 2) {
+            undef $GEN_AT;
+        }
+        else {
+            $GEN_AT = $from + ($slot_end - $from) * (1 - sqrt(rand()));
+            # keep strictly inside the slot so the block's timeslot stays $timeslot
+            $GEN_AT = $slot_end - 0.001 if $GEN_AT >= $slot_end;
+        }
     }
     return $GEN_AT;
 }

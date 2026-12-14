@@ -276,7 +276,9 @@ sub main_loop {
                     }
                     if ($timeslot <= $next_forced) {
                         # Randomized in-slot delay before producing the current slot's block:
-                        # wait a bit after the slot start so we can first see peers' blocks and
+                        # wait a bit after the slot start (or after the end of the previous
+                        # generation if it is later; no block in this slot at all if that
+                        # is in its second half) so we can first see peers' blocks and
                         # collect more transactions (incl. slashing), and not commit our single
                         # per-slot stake to a block that is about to be outcompeted. Applies
                         # only to the current slot; a past slot (genesis catch-up / forced for
@@ -287,8 +289,21 @@ sub main_loop {
                         # would displace the pending target.
                         my $gen_at = $timeslot == timeslot($time) && !QBitcoin::Generate->contest_pending_past($timeslot)
                             ? QBitcoin::Generate->gen_time($timeslot) : 0;
-                        if (Time::HiRes::time() >= $gen_at) {
+                        if (!defined($gen_at) && $timeslot == $next_forced) {
+                            # The slot of a forced block is never skipped: the block can
+                            # not be produced later (by the genesis node only), and the
+                            # blockchain does not go on without it
+                            $gen_at = 0;
+                        }
+                        if (!defined($gen_at)) {
+                            # The previous generation has ended too late in this slot, no
+                            # block in it: the timeout below wakes us at the next slot
+                        }
+                        elsif (Time::HiRes::time() >= $gen_at) {
                             QBitcoin::Generate->generate($timeslot);
+                            # The delay of the next slot is counted from here if the
+                            # generation has run into that slot, see gen_time()
+                            QBitcoin::Generate::Control->generation_end(Time::HiRes::time());
                             $blockchain_time = QBitcoin::Block->blockchain_time // 0;
                         }
                         else {
