@@ -55,7 +55,7 @@ sub choose_for_block {
     my $tx_in_block = $size ? 1 : 0;
     # It's not possible that input was spent in stake transaction
     # b/c we do not use inputs existing in any mempool transaction for stake tx
-    my %spent;    # outputs consumed by selected transactions, by txo->key
+    my %spent;    # outputs consumed by selected coinbase/slashing transactions, by txo->key
     my %in_block; # hashes of selected transactions
     my @selected;
 
@@ -113,21 +113,36 @@ sub choose_for_block {
 
     return @selected unless @standard;
 
-    # Build the dependency graph over the candidates
+    # Build the dependency graph over the candidates. The inputs are examined here, once
+    # for a transaction; the packages are then built by walking the graph only. A package
+    # is built many times (for each descendant of its members, and again after each
+    # inclusion), so with the inputs examined on each walk a chain of transactions with
+    # hundreds of inputs each took seconds to choose from.
     my %cand = map { $_->hash => $_ } @standard;
+    my %parents;  # candidate hash -> [ hashes of the candidates whose outputs it spends ]
     my %children; # candidate hash -> [ hashes of candidates spending its outputs ]
+    my %spenders; # txo key -> [ hashes of the candidates spending it ]
     my %dead;     # candidate hash -> 1: can not be included in this block
     CAND: foreach my $tx (@standard) {
+        my $hash = $tx->hash;
+        my (@parents, %is_parent, @keys);
         foreach my $in (@{$tx->in}) {
             my $txo = $in->{txo};
-            if ($txo->tx_out && $txo->tx_out ne $tx->hash) {
+            if ($txo->tx_out && $txo->tx_out ne $hash) {
                 # Already confirmed spent
-                $dead{$tx->hash} = 1;
+                $dead{$hash} = 1;
                 next CAND;
             }
+            my $key = $txo->key;
+            if (exists $spent{$key}) {
+                # spent by a selected coinbase/slashing transaction
+                $dead{$hash} = 1;
+                next CAND;
+            }
+            push @keys, $key;
             my $ph = $txo->tx_in;
             if ($cand{$ph}) {
-                push @{$children{$ph}}, $tx->hash;
+                push @parents, $ph unless $is_parent{$ph}++;
                 next;
             }
             next if $in_block{$ph}; # created by a selected coinbase/slashing transaction
@@ -136,25 +151,43 @@ sub choose_for_block {
                 if (!defined($tx_in->block_height) || $tx_in->block_height >= $block_height) {
                     # unconfirmed and not a candidate (excluded or filtered out),
                     # or confirmed in a block that will be rolled back
-                    $dead{$tx->hash} = 1;
+                    $dead{$hash} = 1;
                     next CAND;
                 }
             }
-            elsif (!QBitcoin::Transaction->get($tx->hash)) {
+            elsif (!QBitcoin::Transaction->get($hash)) {
                 # dropped as dependent on $ph
-                $dead{$tx->hash} = 1;
+                $dead{$hash} = 1;
                 next CAND;
             }
             # otherwise the input is stored in the database, so confirmed in the best branch
         }
+        $parents{$hash} = \@parents;
+        push @{$children{$_}}, $hash foreach @parents;
+        push @{$spenders{$_}}, $hash foreach @keys;
     }
-
-    my %pkg;    # candidate hash -> { order => [ member hashes, ancestors first ], fee, size }
+    # Only an output which several candidates spend matters further: at most one of them
+    # gets into the block, and no two of them into one package
+    my %contested; # candidate hash -> [ keys of its inputs which other candidates spend too ]
+    foreach my $key (keys %spenders) {
+        my $list = $spenders{$key};
+        if (@$list > 1) {
+            push @{$contested{$_}}, $key foreach @$list;
+        }
+        else {
+            delete $spenders{$key};
+        }
+    }
+    # candidate hash -> { order => [ member hashes, ancestors first ], fee, size }. The fee
+    # and the size are kept current as the ancestors get included, the order is as built
+    my %pkg;
     my %capped; # candidate hash -> 1: too many unconfirmed ancestors; retried after some are included
+    my %graph = ( cand => \%cand, parents => \%parents, contested => \%contested,
+                  in_block => \%in_block, dead => \%dead, capped => \%capped );
     my $build_pkg = sub {
         my ($hash) = @_;
         my %ctx = ( seen => {}, pkg_spent => {}, order => [], fee => 0, size => 0 );
-        if (_pkg_dfs($hash, \%ctx, \%cand, \%in_block, \%dead, \%spent, 0)) {
+        if (_pkg_dfs($hash, \%ctx, \%graph, 0)) {
             delete $capped{$hash};
             $pkg{$hash} = { order => $ctx{order}, fee => $ctx{fee}, size => $ctx{size} };
             return 1;
@@ -172,40 +205,39 @@ sub choose_for_block {
         next if $dead{$tx->hash};
         $build_pkg->($tx->hash);
     }
-    # Static order by initial package score; candidates rescored later go to %modified
-    my @queue = sort { _cmp_pkg($pkg{$a->hash}, $a, $pkg{$b->hash}, $b) }
-                grep { $pkg{$_->hash} } @standard;
-    my $cursor = 0;
-    my %modified; # candidate hash -> 1: %pkg entry was rebuilt, position in @queue is stale
+    # The candidates by the package score, the best first: a heap of
+    # [ package fee, package size, received time, hash ]. An entry holds the score the
+    # package had when it was pushed; a package which changes gets a new entry, and the
+    # outdated one is dropped when it comes to the top
+    my $entry = sub {
+        my ($hash) = @_;
+        return [ $pkg{$hash}->{fee}, $pkg{$hash}->{size}, $cand{$hash}->received_time // 0, $hash ];
+    };
+    # a sorted array is a heap
+    my @heap = sort { _cmp_entry($a, $b) } map { $entry->($_->hash) } grep { $pkg{$_->hash} } @standard;
     my %failed;   # candidate hash -> 1: package did not fit; cleared if the package shrinks
     my $failures = 0;
     my @included_rates;    # sorted int(fee*1024/size) of selected standard txs with fee > 0
     my $included_zero_fee = 0;
 
-    SELECT: while (1) {
-        while ($cursor <= $#queue) {
-            my $h = $queue[$cursor]->hash;
-            last if !$in_block{$h} && !$modified{$h} && !$failed{$h} && $pkg{$h};
-            $cursor++;
+    while (@heap) {
+        my $top = $heap[0];
+        my $best = $top->[3];
+        my $p = $pkg{$best};
+        if (!$p || $in_block{$best} || $failed{$best} || $p->{fee} != $top->[0] || $p->{size} != $top->[1]) {
+            _heap_pop(\@heap); # outdated
+            next;
         }
-        my $best;
-        foreach my $h (keys %modified) {
-            if ($in_block{$h} || $failed{$h} || !$pkg{$h}) {
-                delete $modified{$h};
-                next;
-            }
-            $best = $h if !defined($best) || _cmp_pkg($pkg{$h}, $cand{$h}, $pkg{$best}, $cand{$best}) < 0;
-        }
-        if ($cursor <= $#queue) {
-            my $h = $queue[$cursor]->hash;
-            $best = $h if !defined($best) || _cmp_pkg($pkg{$h}, $cand{$h}, $pkg{$best}, $cand{$best}) < 0;
-        }
-        last unless defined $best;
-
-        # Rebuild: %spent and %dead may have grown since this package was scored
+        # Rebuild: the order of the members is needed, and %dead may have grown since this
+        # package was scored. A package which is dead now has no %pkg, its entry is outdated
         $build_pkg->($best)
             or next;
-        my $p = $pkg{$best};
+        $p = $pkg{$best};
+        if ($p->{fee} != $top->[0] || $p->{size} != $top->[1]) {
+            # the score was not current, take the candidate by the right one
+            _heap_push(\@heap, $entry->($best));
+            next;
+        }
         if ($tx_in_block + @{$p->{order}} > MAX_TX_IN_BLOCK || $size + $p->{size} > MAX_BLOCK_SIZE) {
             $failed{$best} = 1;
             last if ++$failures >= MAX_PACKAGE_FAILURES;
@@ -238,8 +270,14 @@ sub choose_for_block {
             my $tx = $cand{$h};
             push @selected, $tx;
             $in_block{$h} = 1;
-            foreach my $in (@{$tx->in}) {
-                $spent{$in->{txo}->key} = 1;
+            # The other candidates spending the same outputs can never be included
+            foreach my $key (@{$contested{$h} // []}) {
+                foreach my $other (@{$spenders{$key}}) {
+                    next if $other eq $h;
+                    $dead{$other} = 1;
+                    delete $pkg{$other};
+                    delete $capped{$other};
+                }
             }
             $size += $tx->size;
             $tx_in_block++;
@@ -251,15 +289,46 @@ sub choose_for_block {
             }
         }
         $failures = 0;
-        # Rescore descendants: their remaining (not included) package part changed
-        my %touch;
+        # Rescore the descendants: their remaining (not included) package part changed.
+        # A package which has an included transaction loses just it, so it is not built
+        # again: with thousands of descendants that was the whole time of the selection.
+        # A descendant of a capped or a dead candidate is capped or dead itself (it has
+        # all the ancestors of that one), so the walk does not go below them
+        my %shrunk;   # candidate hash -> 1: the package lost a member
+        my %frontier; # capped candidates right below the included ones and their packages
         foreach my $h (@{$p->{order}}) {
-            _collect_descendants($h, \%children, \%touch);
+            my ($fee, $tx_size) = ($cand{$h}->fee, $cand{$h}->size);
+            my %seen;
+            my @stack = @{$children{$h} // []};
+            while (defined(my $d = pop @stack)) {
+                next if $seen{$d}++;
+                if (!$in_block{$d}) { # otherwise a member of this package: only walk through
+                    next if $dead{$d};
+                    if ($capped{$d}) {
+                        $frontier{$d} = 1;
+                        next;
+                    }
+                    my $dp = $pkg{$d}
+                        or next;
+                    $dp->{fee}  -= $fee;
+                    $dp->{size} -= $tx_size;
+                    $shrunk{$d} = 1;
+                }
+                push @stack, @{$children{$d} // []};
+            }
         }
-        foreach my $h (keys %touch) {
-            next if $in_block{$h} || $dead{$h};
-            delete $failed{$h}; # the package shrank, it may fit now
-            $modified{$h} = 1 if $build_pkg->($h);
+        foreach my $d (keys %shrunk) {
+            delete $failed{$d}; # the package shrank, it may fit now
+            _heap_push(\@heap, $entry->($d));
+        }
+        # A capped candidate may have few enough ancestors now, and then its children too
+        my @retry = keys %frontier;
+        while (defined(my $d = pop @retry)) {
+            next if !$capped{$d};
+            $build_pkg->($d)
+                or next;
+            _heap_push(\@heap, $entry->($d));
+            push @retry, grep { $capped{$_} } @{$children{$d} // []};
         }
     }
     return @selected;
@@ -285,37 +354,38 @@ sub _obstructed {
 }
 
 # Depth-first walk over not-yet-included mempool ancestors; emits parents before
-# children into $ctx->{order} and sums package fee and size.
+# children into $ctx->{order} and sums package fee and size. Walks the graph built by
+# choose_for_block() and never looks at the inputs: a package is built many times.
 # Returns false if the package is unusable: $ctx->{capped} is set if it exceeds
 # MAX_PACKAGE_TX (may shrink after some ancestors are included), otherwise the
 # package contains a conflict or a dead ancestor and the root is dead for good.
 sub _pkg_dfs {
-    my ($hash, $ctx, $cand, $in_block, $dead, $spent, $depth) = @_;
+    my ($hash, $ctx, $graph, $depth) = @_;
     return 1 if $ctx->{seen}{$hash}++;
-    return 1 if $in_block->{$hash};
+    return 1 if $graph->{in_block}{$hash};
     if ($depth > MAX_PACKAGE_TX) {
         $ctx->{capped} = 1;
         return 0;
     }
-    my $tx = $cand->{$hash}
-        or return 1; # not a candidate: input checked on the graph build, confirmed in the best branch
-    return 0 if $dead->{$hash};
-    foreach my $in (@{$tx->in}) {
-        my $txo = $in->{txo};
-        my $key = $txo->key;
-        if (exists $spent->{$key}) {
-            # conflicts with an already selected transaction, never includable
-            $dead->{$hash} = 1;
-            return 0;
-        }
-        if ($ctx->{pkg_spent}{$key}++) {
+    # A transaction which conflicts with a selected one is dead, never includable
+    return 0 if $graph->{dead}{$hash};
+    if ($depth && $graph->{capped}{$hash}) {
+        # The ancestor has too many ancestors itself, and all of them are ours
+        $ctx->{capped} = 1;
+        return 0;
+    }
+    if (my $contested = $graph->{contested}{$hash}) {
+        foreach my $key (@$contested) {
             # two members of the package spend the same output; the root needs both,
             # so it is dead, but each member may be valid in another package
-            return 0;
+            return 0 if $ctx->{pkg_spent}{$key}++;
         }
-        _pkg_dfs($txo->tx_in, $ctx, $cand, $in_block, $dead, $spent, $depth + 1)
+    }
+    foreach my $parent (@{$graph->{parents}{$hash}}) {
+        _pkg_dfs($parent, $ctx, $graph, $depth + 1)
             or return 0;
     }
+    my $tx = $graph->{cand}{$hash};
     push @{$ctx->{order}}, $hash;
     $ctx->{fee}  += $tx->fee;
     $ctx->{size} += $tx->size;
@@ -326,22 +396,44 @@ sub _pkg_dfs {
     return 1;
 }
 
-# Package feerate descending (compare without division), then oldest first for determinism
-sub _cmp_pkg {
-    my ($pa, $ta, $pb, $tb) = @_;
+# Entries of the candidates heap, [ package fee, package size, received time, hash ]:
+# package feerate descending (compare without division), then oldest first for determinism
+sub _cmp_entry {
+    my ($a, $b) = @_;
     return
-        $pb->{fee} * $pa->{size} <=> $pa->{fee} * $pb->{size} ||
-        ($ta->received_time // 0) <=> ($tb->received_time // 0) ||
-        $ta->hash cmp $tb->hash;
+        $b->[0] * $a->[1] <=> $a->[0] * $b->[1] ||
+        $a->[2] <=> $b->[2] ||
+        $a->[3] cmp $b->[3];
 }
 
-sub _collect_descendants {
-    my ($hash, $children, $touch) = @_;
-    my @stack = @{$children->{$hash} // []};
-    while (defined(my $h = pop @stack)) {
-        next if $touch->{$h}++;
-        push @stack, @{$children->{$h} // []};
+sub _heap_push {
+    my ($heap, $entry) = @_;
+    my $i = @$heap;
+    while ($i) {
+        my $up = ($i - 1) >> 1;
+        last if _cmp_entry($heap->[$up], $entry) <= 0;
+        $heap->[$i] = $heap->[$up];
+        $i = $up;
     }
+    $heap->[$i] = $entry;
+}
+
+sub _heap_pop {
+    my ($heap) = @_;
+    my $top = $heap->[0];
+    my $last = pop @$heap;
+    if (@$heap) {
+        my $i = 0;
+        my $n = @$heap;
+        while ((my $child = 2 * $i + 1) < $n) {
+            $child++ if $child + 1 < $n && _cmp_entry($heap->[$child + 1], $heap->[$child]) < 0;
+            last if _cmp_entry($last, $heap->[$child]) <= 0;
+            $heap->[$i] = $heap->[$child];
+            $i = $child;
+        }
+        $heap->[$i] = $last;
+    }
+    return $top;
 }
 
 # $rates is sorted ascending; count entries below $min_fee
