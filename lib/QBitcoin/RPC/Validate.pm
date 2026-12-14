@@ -29,6 +29,7 @@ my %SPEC = (
     minconf        => qr/^(?:0|[1-9][0-9]{0,9})\z/,
     conf_target    => qr/^[1-9][0-9]?\z/,
     estimate_mode  => qr/^(?:economical|conservative)\z/i,
+    tx_size        => qr/^[1-9][0-9]{0,9}\z/,
     token_id       => qr/^[0-9a-f]{64}\z/,
     verbose        => \&validate_boolean,
     replace        => \&validate_boolean,

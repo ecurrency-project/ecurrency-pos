@@ -32,7 +32,8 @@ use QBitcoin::Generate::Control;
 use QBitcoin::Protocol;
 use QBitcoin::Peer;
 use QBitcoin::ConnectionList;
-use QBitcoin::Utils qw(get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fees check_tx_tokens_balance);
+use QBitcoin::Utils qw(get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
+use QBitcoin::MinFee qw(FEE_LINEAR_SIZE);
 use Bitcoin::Serialized;
 use Bitcoin::Block;
 
@@ -2402,21 +2403,21 @@ sub cmd_getnewaddress {
     return $self->response_ok({ address => $address, private_key => wallet_import_format($keypair->pk_serialize) });
 }
 
-$PARAMS{estimatesmartfee} = "conf_target estimate_mode?";
+$PARAMS{estimatesmartfee} = "conf_target estimate_mode? tx_size?";
 $HELP{estimatesmartfee} = qq(
-Estimates the approximate fee per kilobyte needed for a transaction to begin
-confirmation within conf_target blocks if possible.
+Estimates the fee per kilobyte needed for a transaction to be included in the next block.
+
+The minimal fee rate of a block grows with the block size and applies to all its
+transactions, so the fee rate needed for a transaction depends on its size.
+The estimate for a size is enough for any transaction of this size or less.
 
 Arguments:
-1. conf_target      (numeric, required) Confirmation target in blocks (1 - 99)
-2. estimate_mode    (string, optional, default=CONSERVATIVE) The fee estimate mode.
-                    Whether to return a more conservative estimate which also satisfies
-                    a longer history. A conservative estimate potentially returns a
-                    higher feerate and is more likely to be sufficient for the desired
-                    target, but is not as responsive to short term drops in the
-                    prevailing fee market.  Must be one of:
+1. conf_target      (numeric, required) Confirmation target in blocks (1 - 99).
+                    Accepted for compatibility, the estimate is always for the next block.
+2. estimate_mode    (string, optional) Accepted for compatibility and ignored. Must be one of:
                     "ECONOMICAL"
                     "CONSERVATIVE"
+3. tx_size          (numeric, optional, default=${\FEE_LINEAR_SIZE}) The transaction size in bytes.
 
 Result:
 {                   (json object)
@@ -2429,18 +2430,20 @@ Result:
 
 Examples:
 > qbitcoin-cli estimatesmartfee 6
+> qbitcoin-cli estimatesmartfee 6 ECONOMICAL 30000
 > curl --user myusername --data-binary '{"jsonrpc": "1.0", "id": "curltest", "method": "estimatesmartfee", "params": [6]}' -H 'content-type: application/json;' http://127.0.0.1:${\RPC_PORT}/
 );
 sub cmd_estimatesmartfee {
     my $self = shift;
-    my ($target, $mode) = @{$self->args};
-    $mode //= "CONSERVATIVE";
-    $target /= 2 if uc($mode) eq "CONSERVATIVE";
-    my ($result, $error) = estimate_fees($target);
+    my ($target, $mode, $tx_size) = @{$self->args};
+    if (defined($tx_size) && $tx_size > MAX_TX_SIZE) {
+        return $self->response_error("Transaction size too large: $tx_size > " . MAX_TX_SIZE, ERR_INVALID_REQUEST);
+    }
+    my ($fee_per_kb, $error) = estimate_fee($tx_size);
     if ($error) {
         return $self->response_error($error, ERR_INTERNAL_ERROR);
     }
-    return $self->response_ok({ feerate => $result->{$target} * 1024 / DENOMINATOR });
+    return $self->response_ok({ feerate => $fee_per_kb / DENOMINATOR });
 }
 
 $PARAMS{stakeaddress} = "address";

@@ -1,0 +1,162 @@
+#! /usr/bin/env perl
+use warnings;
+use strict;
+
+use FindBin '$Bin';
+use lib ("$Bin/../lib", "$Bin/lib");
+
+use Test::More;
+use Test::MockModule;
+use List::Util qw(sum0);
+use QBitcoin::Test::ORM;
+use QBitcoin::Test::BlockSerialize;
+use QBitcoin::Test::MakeTx;
+use QBitcoin::Test::Send qw(send_block send_tx send_raw_tx);
+use QBitcoin::Const;
+use QBitcoin::Config;
+use QBitcoin::ProtocolState qw(blockchain_synced mempool_synced);
+use QBitcoin::MinFee qw(min_fee MIN_FEE FEE_LINEAR_SIZE);
+use QBitcoin::Block;
+use QBitcoin::Transaction;
+use QBitcoin::Mempool;
+use QBitcoin::Utils qw(estimate_fee);
+
+# A queue of large transactions paying the floor rate and a few small ones paying more,
+# on top of a small block. A block with a large transaction needs much more than the floor
+# rate from all its transactions, so the large ones wait for the only slot for a transaction
+# below min_fee, and only in a block without other paid transactions.
+# The transaction paid by the estimate must enter the next block as a paying one.
+
+use constant {
+    STAKE_SIZE => 176,
+    SMALL_SIZE => 207,
+    LARGE_SIZE => 28700,
+    QUEUE_LEN  => 20,
+};
+
+#$config->{debug} = 1;
+
+my $protocol_module = Test::MockModule->new('QBitcoin::Protocol');
+$protocol_module->mock('send_message', sub { 1 });
+$config->{regtest} = 1;
+
+my %size; # tx hash => size, for the transactions which are not small
+my $transaction_module = Test::MockModule->new('QBitcoin::Transaction');
+$transaction_module->mock('validate_coinbase', sub { 0 });
+$transaction_module->mock('coins_created', sub { $_[0]->{coins_created} //= @{$_[0]->in} ? 0 : sum0(map { $_->value } @{$_[0]->out}) });
+$transaction_module->mock('serialize_coinbase', sub { "\x00" });
+$transaction_module->mock('deserialize_coinbase', sub { unpack("C", shift->get(1)) });
+$transaction_module->mock('size', sub : lvalue {
+    my $tx = $_[0];
+    $tx->{size} = defined($tx->{hash}) && $size{$tx->{hash}} // (($tx->{fee} // 0) < 0 ? STAKE_SIZE : SMALL_SIZE);
+    $tx->{size};
+});
+
+my $block_module = Test::MockModule->new('QBitcoin::Block');
+$block_module->mock('static_reward', sub { 0 });
+
+blockchain_synced(1);
+mempool_synced(1);
+
+sub send_sized_tx {
+    my ($size, $fee, $prev_tx) = @_;
+    my $tx = make_tx($prev_tx, $fee);
+    $size{$tx->hash} = $size;
+    return send_raw_tx($tx);
+}
+
+sub fee_by_rate {
+    my ($fee_per_kb, $size) = @_;
+    return int(($fee_per_kb * $size + 1023) / 1024);
+}
+
+send_block(0, "a0", undef, 50, send_tx(0, undef));
+# Confirmed coins for the transactions of the test; the output value grows with each
+# transaction made, skip the ones which are not enough for the fee of a large transaction
+make_tx(undef, 0) foreach 1 .. 30;
+my @coins = map { send_tx(0, undef) } 1 .. QUEUE_LEN + 20;
+send_block(1, "a1", "a0", 52, @coins);
+is(QBitcoin::Block->blockchain_height, 1, "Block with coins accepted");
+# The best block is a small one with min_fee on the floor
+my $stake = send_tx(-1, shift @coins);
+send_block(2, "a2", "a1", 54, $stake, send_tx(fee_by_rate(MIN_FEE, SMALL_SIZE), shift @coins));
+my $best_block = QBitcoin::Block->best_block;
+is($best_block->height, 2, "Small block accepted");
+is($best_block->size, STAKE_SIZE + SMALL_SIZE, "Small block size");
+is($best_block->min_fee, MIN_FEE, "Small block min_fee is on the floor");
+
+my $queue_fee = fee_by_rate(MIN_FEE, LARGE_SIZE);
+my $queue_rate = int($queue_fee * 1024 / LARGE_SIZE);
+my @queue = map { send_sized_tx(LARGE_SIZE, $queue_fee, shift @coins) } 1 .. QUEUE_LEN;
+my $small_fee = fee_by_rate(MIN_FEE, SMALL_SIZE);
+my $small_rate = int($small_fee * 1024 / SMALL_SIZE);
+my @small = map { send_tx($small_fee, shift @coins) } 1 .. 3;
+is(scalar(QBitcoin::Transaction->mempool_list), @queue + @small, "All transactions are in the mempool");
+cmp_ok($small_rate, '>', $queue_rate, "Small transactions pay more than the queue");
+
+my $block_time = $best_block->time + BLOCK_INTERVAL * FORCE_BLOCKS;
+
+sub next_block_txs {
+    return QBitcoin::Mempool->choose_for_block(STAKE_SIZE, $block_time, $best_block, 1);
+}
+
+sub next_block_min_fee {
+    return min_fee($best_block, STAKE_SIZE + sum0(map { $_->size } @_));
+}
+
+# The shape of the problem: a queued transaction does not pay min_fee of the block it is in
+{
+    my @chosen = next_block_txs();
+    my $min_fee = next_block_min_fee(@chosen);
+    my @paying = grep { int($_->fee * 1024 / $_->size) >= $min_fee } @chosen;
+    my %queued = map { $_->hash => 1 } @queue;
+    is(scalar(grep { $queued{$_->hash} } @paying), 0, "No queued transaction enters the next block as a paying one");
+    cmp_ok(min_fee($best_block, STAKE_SIZE + LARGE_SIZE), '>', $queue_rate, "Block with a large transaction needs more than the queue pays");
+}
+
+# Pay for a transaction of $tx_size by the estimate for $estimate_size and check that
+# it is chosen for the next block and pays not less than min_fee of this block
+sub check_estimate {
+    my ($name, $estimate_size, $tx_size) = @_;
+    my ($fee_per_kb, $error) = estimate_fee($estimate_size);
+    is($error, undef, "$name: no error");
+    my $fee = fee_by_rate($fee_per_kb, $tx_size);
+    my $tx = send_sized_tx($tx_size, $fee, shift @coins);
+    my @chosen = next_block_txs();
+    ok(scalar(grep { $_->hash eq $tx->hash } @chosen), "$name: chosen for the next block with fee rate $fee_per_kb");
+    cmp_ok(int($fee * 1024 / $tx_size), '>=', next_block_min_fee(@chosen), "$name: pays min_fee of the next block");
+    QBitcoin::Transaction->get($tx->hash)->drop;
+    return $fee_per_kb;
+}
+
+my $small_estimate = check_estimate("small transaction", SMALL_SIZE, SMALL_SIZE);
+my $large_estimate = check_estimate("large transaction", LARGE_SIZE, LARGE_SIZE);
+cmp_ok($small_estimate, '<', $large_estimate, "Large transaction needs higher fee rate than the small one");
+cmp_ok($large_estimate, '>', $queue_rate, "The estimate is not the rate of the queue");
+my ($default_estimate) = estimate_fee();
+cmp_ok($default_estimate, '>=', $large_estimate, "The estimate without the size is not less than for a large transaction");
+cmp_ok(FEE_LINEAR_SIZE, '>=', LARGE_SIZE, "The large transaction is within the default size");
+check_estimate("large transaction by the default estimate", undef, LARGE_SIZE);
+check_estimate("small transaction by the default estimate", undef, SMALL_SIZE);
+check_estimate("two large transactions size", 2 * LARGE_SIZE, 2 * LARGE_SIZE);
+
+# The block with the transaction paid by the estimate is valid, and the estimate
+# follows the new best block
+{
+    my ($fee_per_kb) = estimate_fee(LARGE_SIZE);
+    my $fee = fee_by_rate($fee_per_kb, LARGE_SIZE);
+    my $tx = send_sized_tx(LARGE_SIZE, $fee, shift @coins);
+    my @chosen = next_block_txs();
+    my $reward = QBitcoin::Block->reward($best_block, sum0(map { $_->fee } @chosen), $block_time);
+    my $stake = send_tx(-$reward, shift @coins);
+    send_block(3, "a3", "a2", 56, $stake, @chosen);
+    $best_block = QBitcoin::Block->best_block;
+    is($best_block->height, 3, "Block with the transaction paid by the estimate accepted");
+    ok(defined(QBitcoin::Transaction->get($tx->hash)->block_height), "The transaction is confirmed");
+    cmp_ok(int($fee * 1024 / LARGE_SIZE), '>=', $best_block->min_fee, "The transaction pays min_fee of its block");
+    $block_time = $best_block->time + BLOCK_INTERVAL * FORCE_BLOCKS;
+    check_estimate("large transaction after a large block", LARGE_SIZE, LARGE_SIZE);
+    check_estimate("small transaction after a large block", SMALL_SIZE, SMALL_SIZE);
+}
+
+done_testing();

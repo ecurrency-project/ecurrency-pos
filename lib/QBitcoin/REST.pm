@@ -32,7 +32,7 @@ use QBitcoin::Wallet;
 use QBitcoin::Transaction;
 use QBitcoin::Block;
 use QBitcoin::TXO;
-use QBitcoin::Utils qw(get_address_txs get_address_utxo address_stats all_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fees check_tx_tokens_balance);
+use QBitcoin::Utils qw(get_address_txs get_address_utxo address_stats all_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
 use QBitcoin::Crypto qw(pk_import pk_alg generate_keypair);
 use QBitcoin::Generate;
 use QBitcoin::Generate::Control;
@@ -278,9 +278,10 @@ sub process_request {
         }
         elsif ($path[0] eq "fee-estimates") {
             my @targets = (1 .. 25, 144, 504, 1008);
-            my ($result, $error) = estimate_fees(@targets);
+            my ($fee_per_kb, $error) = estimate_fee();
             return $self->http_response(503, $error) if $error;
-            return $self->http_ok($result);
+            # The estimate is for the next block, the same for any confirmation target
+            return $self->http_ok({ map { $_ => $fee_per_kb / 1024 } @targets });
         }
         elsif ($path[0] eq "status") {
             return $self->http_ok(node_status());

@@ -18,11 +18,11 @@ our @EXPORT_OK = qw(
     get_tokens_txs
     get_tokens_info
     create_txo
-    estimate_fees
+    estimate_fee
     check_tx_tokens_balance
 );
 
-use List::Util qw(sum0);
+use List::Util qw(sum0 max);
 use QBitcoin::Log;
 use QBitcoin::Const;
 use QBitcoin::ORM qw(dbh DEBUG_ORM);
@@ -31,7 +31,7 @@ use QBitcoin::RedeemScript;
 use QBitcoin::TXO;
 use QBitcoin::Transaction;
 use QBitcoin::Block;
-use QBitcoin::MinFee qw(MIN_FEE);
+use QBitcoin::MinFee qw(min_fee MIN_FEE FEE_LINEAR_SIZE);
 use QBitcoin::ProtocolState qw(blockchain_synced mempool_synced);
 
 use constant MAX_TXO_PER_ADDRESS => 10_000;
@@ -1052,10 +1052,18 @@ sub check_tx_tokens_balance {
     return (undef, @warnings ? join("; ", @warnings) : undef);
 }
 
-# estimate_fees(@targets) - estimate fee rates for given confirmation targets
-# Returns ($result, $error) where $result is { target => feerate_sat_per_byte } or undef on error
-sub estimate_fees {
-    my (@targets) = @_;
+# estimate_fee($tx_size) - the lowest fee rate with which a transaction of the given size
+# is included in the next block as a paying one.
+# min_fee of a block grows with its size and applies to all its transactions (see
+# QBitcoin::MinFee and Block::Validate), so the rate fits when it is not less than min_fee
+# of the block with the stake, this transaction and all mempool transactions paying this
+# rate or more. Transactions which do not fit such block at their own rate wait for the
+# only slot for a transaction below min_fee (MAX_EMPTY_TX_IN_BLOCK); the estimate does not
+# rely on this slot and is above their rate.
+# The rate for a size fits any smaller transaction; default size is FEE_LINEAR_SIZE.
+# Returns ($fee_per_kb, $error), the fee is in satoshi per 1024 bytes
+sub estimate_fee {
+    my ($tx_size) = @_;
     blockchain_synced() && mempool_synced()
         or return (undef, "Blockchain is not synced");
     my $height = QBitcoin::Block->blockchain_height;
@@ -1063,38 +1071,40 @@ sub estimate_fees {
         or return (undef, "Blockchain is not initialized");
     my $best_block = QBitcoin::Block->best_block($height)
         or return (undef, "Best block not found");
-    my @mempool = QBitcoin::Transaction->mempool_list();
-    my $min_fee_rate = ( $best_block->min_fee > MIN_FEE ? $best_block->min_fee : MIN_FEE ) / 1024;
-    my %result;
-    my @sorted = sort { $b->fee / $b->size <=> $a->fee / $a->size }
-        grep { ($_->is_standard || $_->is_tokens) && $_->fee / $_->size > $min_fee_rate } @mempool;
-    my $total_size = sum0 map { $_->size } @sorted;
-    my $block_size = $best_block->size;
-    my $acc_size = 0;
-    my $tx_idx = 0;
-    foreach my $target (sort { $a <=> $b } @targets) {
-        if (@mempool < $target) {
-            $result{$target} = MIN_FEE / 1024;
-            next;
-        }
-        if ($total_size < $target * $block_size) {
-            $result{$target} = $min_fee_rate;
-            next;
-        }
-        my $target_size = $target * $block_size;
-        while ($tx_idx < @sorted && $acc_size < $target_size) {
-            $acc_size += $sorted[$tx_idx]->size;
-            $tx_idx++;
-        }
-        if ($tx_idx > 0) {
-            $result{$target} = $sorted[$tx_idx - 1]->fee / $sorted[$tx_idx - 1]->size;
-            $result{$target} = $min_fee_rate if $result{$target} < $min_fee_rate;
-        }
-        else {
-            $result{$target} = $min_fee_rate;
-        }
+    # Rates are integer as in the block validation; the most paying transactions go first
+    my @mempool = sort { $b->[0] <=> $a->[0] }
+        map { [ int($_->fee * 1024 / $_->size), $_->size ] }
+        grep { ($_->is_standard || $_->is_tokens) && $_->fee > 0 } QBitcoin::Transaction->mempool_list();
+    my $size = stake_size($height) + ($tx_size // FEE_LINEAR_SIZE);
+    my $fee = max(min_fee($best_block, $size), MIN_FEE);
+    for (my $i = 0; $i < @mempool; ) {
+        my $rate = $mempool[$i]->[0];
+        last if $rate < $fee; # we are above these transactions, they do not enlarge the block for us
+        # Transactions with the same rate: the older ones are chosen first, so all of them are before us
+        my $same_rate_size = 0;
+        $same_rate_size += $mempool[$i++]->[1] while $i < @mempool && $mempool[$i]->[0] == $rate;
+        my $fee_with = min_fee($best_block, $size + $same_rate_size);
+        # These transactions do not fit the block at their rate, and neither do we behind them
+        return ($rate + 1, undef) if $fee_with > $rate;
+        $size += $same_rate_size;
+        $fee = max($fee_with, MIN_FEE);
     }
-    return (\%result, undef);
+    return ($fee, undef);
+}
+
+# The stake transaction is a part of the block size, and its size in the next block
+# depends on the validator: take the largest one of the recent blocks
+sub stake_size {
+    my ($height) = @_;
+    my $stake_size = 0;
+    for (my $h = $height; $h >= 0 && $h > $height - INCORE_LEVELS; $h--) {
+        my $block = QBitcoin::Block->best_block($h)
+            or last;
+        my $stake = $block->transactions->[0]
+            or next;
+        $stake_size = $stake->size if $stake->is_stake && $stake_size < $stake->size;
+    }
+    return $stake_size;
 }
 
 1;
