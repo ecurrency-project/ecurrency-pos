@@ -278,10 +278,9 @@ sub process_request {
         }
         elsif ($path[0] eq "fee-estimates") {
             my @targets = (1 .. 25, 144, 504, 1008);
-            my ($fee_per_kb, $error) = estimate_fee();
+            my ($fee_per_kb, $error) = estimate_fee(undef, 0, @targets);
             return $self->http_response(503, $error) if $error;
-            # The estimate is for the next block, the same for any confirmation target
-            return $self->http_ok({ map { $_ => $fee_per_kb / 1024 } @targets });
+            return $self->http_ok({ map { $_ => $fee_per_kb->{$_} / 1024 } @targets });
         }
         elsif ($path[0] eq "status") {
             return $self->http_ok(node_status());

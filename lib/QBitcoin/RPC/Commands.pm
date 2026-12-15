@@ -2405,16 +2405,22 @@ sub cmd_getnewaddress {
 
 $PARAMS{estimatesmartfee} = "conf_target estimate_mode? tx_size?";
 $HELP{estimatesmartfee} = qq(
-Estimates the fee per kilobyte needed for a transaction to be included in the next block.
+Estimates the fee per kilobyte needed for a transaction to be included within
+conf_target blocks.
 
 The minimal fee rate of a block grows with the block size and applies to all its
 transactions, so the fee rate needed for a transaction depends on its size.
 The estimate for a size is enough for any transaction of this size or less.
+The estimate for the next blocks is made by the transactions of the mempool:
+those which pay more leave it block by block.
 
 Arguments:
 1. conf_target      (numeric, required) Confirmation target in blocks (1 - 99).
-                    Accepted for compatibility, the estimate is always for the next block.
-2. estimate_mode    (string, optional) Accepted for compatibility and ignored. Must be one of:
+2. estimate_mode    (string, optional, default=CONSERVATIVE) The fee estimate mode.
+                    The minimal fee rate for the same block size reduces with each block,
+                    and new transactions hold it up. An economical estimate counts on
+                    this reduction, a conservative one does not: it is higher and is more
+                    likely to be sufficient for the desired target. Must be one of:
                     "ECONOMICAL"
                     "CONSERVATIVE"
 3. tx_size          (numeric, optional, default=${\FEE_LINEAR_SIZE}) The transaction size in bytes.
@@ -2439,11 +2445,12 @@ sub cmd_estimatesmartfee {
     if (defined($tx_size) && $tx_size > MAX_TX_SIZE) {
         return $self->response_error("Transaction size too large: $tx_size > " . MAX_TX_SIZE, ERR_INVALID_REQUEST);
     }
-    my ($fee_per_kb, $error) = estimate_fee($tx_size);
+    my $economical = defined($mode) && uc($mode) eq "ECONOMICAL";
+    my ($fee_per_kb, $error) = estimate_fee($tx_size, $economical, $target);
     if ($error) {
         return $self->response_error($error, ERR_INTERNAL_ERROR);
     }
-    return $self->response_ok({ feerate => $fee_per_kb / DENOMINATOR });
+    return $self->response_ok({ feerate => $fee_per_kb->{$target} / DENOMINATOR });
 }
 
 $PARAMS{stakeaddress} = "address";
