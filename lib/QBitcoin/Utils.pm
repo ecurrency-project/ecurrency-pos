@@ -948,7 +948,8 @@ sub get_tokens_info {
     my ($token_hash) = @_;
     my ($token_tx) = QBitcoin::Transaction->get_by_hash($token_hash)
         or return undef;
-    $token_tx->is_tokens
+    # A token is the transaction which creates it, not a transfer of it
+    $token_tx->is_tokens && !length($token_tx->token_hash // "")
         or return undef;
     my $data = $token_tx->token_info;
     my $res = {
