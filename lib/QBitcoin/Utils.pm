@@ -349,7 +349,9 @@ sub _add_token_data {
     if (length($data) == 9 && substr($data, 0, 1) eq TOKEN_TXO_TYPE_TRANSFER) {
         $utxo->{token_amount} = unpack("Q<", substr($data, 1, 8));
     }
-    elsif (length($data) == 2 && substr($data, 0, 1) eq TOKEN_TXO_TYPE_PERMISSIONS) {
+    # The token attributes may follow the permissions (a creation output); the permissions
+    # are spent all the same (validate_tokens_tx)
+    elsif (length($data) >= 2 && substr($data, 0, 1) eq TOKEN_TXO_TYPE_PERMISSIONS) {
         my $permissions = unpack("C", substr($data, 1, 1));
         my @perms;
         push (@perms, 'mint') if $permissions & TOKEN_PERMISSION_MINT;
