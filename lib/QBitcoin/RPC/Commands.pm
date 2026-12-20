@@ -2626,11 +2626,22 @@ Arguments:
 1. token_id    (string, required) The token identifier (create transaction).
 
 Result:
-n    (numeric) The total amount of tokens received at this address.
+{
+  "token_id" : "hex",              (string) The token identifier
+  "decimals" : n,                  (numeric) The number of decimals of the token amounts
+  "issuer" : "address",            (string) The address which created the token
+  "name" : "str",                  (string, optional) The token name
+  "symbol" : "str",                (string, optional) The token symbol
+  "create_time" : xxx,             (numeric, optional) The time of the block the token is created in
+  "total_supply" : n,              (numeric) The amount of the token issued: created and minted, the burned
+                                   tokens are not subtracted. Only the first mints are counted: while
+                                   mint_allowed is true it is a lower estimate
+  "mint_allowed" : true|false,     (boolean) The token has the mint permission; false is final
+  "clawback_allowed" : true|false  (boolean) The token has the clawback permission; false is final
+}
 
 Examples:
 
-The received amount of tokens from transactions with at least 1 confirmation
 > qbitcoin-cli gettokensinfo "token_id"
 
 As a JSON-RPC call

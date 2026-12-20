@@ -883,6 +883,65 @@ sub get_tokens_txs {
     return (\@txs_chain, \@txs_mempool);
 }
 
+# The number of transactions get_tokens_info follows the permissions of a token through
+use constant TOKEN_INFO_MAX_TXS => 8;
+
+# The amount of the token issued and the permissions it has, by the transaction which creates it and
+# by the confirmed transactions which spend its permissions. A permission is an output: only
+# a transaction of the token which spends it may mint, and the permission stays only in the outputs
+# of this transaction. The history of a token has no limit and there is no index of its unspent
+# outputs, so at most TOKEN_INFO_MAX_TXS such transactions are looked at:
+# - a permission is lost if no output seen has it; an output not followed to its end has it;
+# - the amount is the created one and the minted by the transactions seen: all issued tokens if
+#   the mint permission is lost, a lower estimate otherwise (the mint may exceed it at any moment);
+# - the burned tokens are not subtracted.
+sub _tokens_issued {
+    my ($token_tx) = @_;
+    my $token_hash = $token_tx->hash;
+    my $supply = 0;
+    my $permissions = 0;
+    my %seen;
+    my @txs = ($token_tx);
+    while (my $tx = shift @txs) {
+        # Integers, not sum0: the amounts are up to 64 bit
+        my ($in_value, $out_value) = (0, 0);
+        foreach my $txo (grep { ($_->token_hash // "") eq $token_hash && $_->is_token_transfer } map { $_->{txo} } @{$tx->in}) {
+            $in_value += unpack("Q<", substr($txo->data, 1, 8));
+        }
+        foreach my $out (grep { $_->is_token_transfer } @{$tx->out}) {
+            $out_value += unpack("Q<", substr($out->data, 1, 8));
+        }
+        if ($out_value > $in_value) {
+            # The amount of one transaction is limited, the amount of the token is not
+            my $minted = $out_value - $in_value;
+            $supply = $minted > MAX_UINT64 - $supply ? MAX_UINT64 : $supply + $minted;
+        }
+        foreach my $out (@{$tx->out}) {
+            my $data = $out->data;
+            length($data) >= 2 && substr($data, 0, 1) eq TOKEN_TXO_TYPE_PERMISSIONS
+                or next;
+            my $out_permissions = unpack("C", substr($data, 1, 1));
+            my $spent_by = $out->tx_out; # in the best branch
+            if (!$spent_by) {
+                $permissions |= $out_permissions;
+            }
+            elsif (exists $seen{$spent_by}) {
+                next;
+            }
+            elsif (keys(%seen) >= TOKEN_INFO_MAX_TXS) {
+                $permissions |= $out_permissions;
+            }
+            else {
+                $seen{$spent_by} = 1;
+                my $next_tx = QBitcoin::Transaction->get_by_hash($spent_by);
+                # Spent by a transaction which is not of the token: the permission is lost
+                push @txs, $next_tx if $next_tx && $next_tx->is_tokens && ($next_tx->token_hash // "") eq $token_hash;
+            }
+        }
+    }
+    return ($supply, $permissions);
+}
+
 sub get_tokens_info {
     my ($token_hash) = @_;
     my ($token_tx) = QBitcoin::Transaction->get_by_hash($token_hash)
@@ -902,7 +961,10 @@ sub get_tokens_info {
             $res->{create_time} = $block->time;
         }
     }
-    # TODO: add total_supply and mint_allowed attributes
+    my ($supply, $permissions) = _tokens_issued($token_tx);
+    $res->{total_supply}     = $supply;
+    $res->{mint_allowed}     = $permissions & TOKEN_PERMISSION_MINT     ? TRUE : FALSE;
+    $res->{clawback_allowed} = $permissions & TOKEN_PERMISSION_CLAWBACK ? TRUE : FALSE;
     return $res;
 }
 
