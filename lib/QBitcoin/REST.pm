@@ -32,7 +32,7 @@ use QBitcoin::Wallet;
 use QBitcoin::Transaction;
 use QBitcoin::Block;
 use QBitcoin::TXO;
-use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo address_stats all_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
+use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo addresses_stats addresses_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
 use QBitcoin::Crypto qw(pk_import pk_alg generate_keypair);
 use QBitcoin::Generate;
 use QBitcoin::Generate::Control;
@@ -161,6 +161,17 @@ sub process_request {
                     or return $self->http_response(404, "Unknown request");
                 return $self->get_address_unspent($path[1]);
             }
+        }
+        elsif ($path[0] eq "addresses") {
+            # The same as "address/<address>" for a list of addresses separated by commas
+            @path == 2
+                or return $self->http_response(404, "Unknown request");
+            my @addresses = split(/,/, $path[1]);
+            @addresses && !grep { !validate_address($_) } @addresses
+                or return $self->http_response(404, "Unknown request");
+            @addresses <= MAX_ADDRESSES_PER_REQUEST
+                or return $self->http_response(400, "Too many addresses");
+            return $self->get_addresses_stats(\@addresses);
         }
         elsif ($path[0] eq "address-prefix") {
             return $self->http_response(500, "Unimplemented");
@@ -877,18 +888,31 @@ sub block_obj {
     };
 }
 
+sub addresses_stats_obj {
+    my ($addresses) = @_;
+    my $stats = addresses_stats($addresses);
+    my $tokens = addresses_tokens_balance($addresses);
+    foreach my $address (keys %$stats) {
+        my $address_tokens = $tokens->{$address};
+        $stats->{$address}->{tokens} = { map { unpack("H*", $_) => $address_tokens->{$_} } keys %$address_tokens };
+    }
+    return $stats;
+}
+
 sub get_address_stats {
     my $self = shift;
     my ($address) = @_;
-    my $stats = address_stats($address)
+    my $stats = addresses_stats_obj([ $address ])->{$address}
         or return $self->http_response(404, "Incorrect address");
-    $stats->{tokens} = {};
-    my $tokens = all_tokens_balance($address);
-    if ($tokens && %$tokens) {
-        foreach my $token (keys %$tokens) {
-            $stats->{tokens}->{unpack("H*", $token)} = $tokens->{$token};
-        }
-    }
+    return $self->http_ok($stats);
+}
+
+sub get_addresses_stats {
+    my $self = shift;
+    my ($addresses) = @_;
+    my $stats = addresses_stats_obj($addresses);
+    !grep { !$stats->{$_} } @$addresses
+        or return $self->http_response(404, "Incorrect address");
     return $self->http_ok($stats);
 }
 

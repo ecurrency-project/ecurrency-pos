@@ -3,7 +3,7 @@ use warnings;
 use strict;
 
 use QBitcoin::Accessors qw(new mk_accessors);
-use QBitcoin::ORM qw(find create :types);
+use QBitcoin::ORM qw(find fetch create :types);
 use QBitcoin::Script qw(script_eval op_pushdata);
 use QBitcoin::Script::OpCodes qw(:OPCODES);
 

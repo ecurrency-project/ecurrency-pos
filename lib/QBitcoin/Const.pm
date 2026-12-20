@@ -79,6 +79,7 @@ use constant QBITCOIN_CONST => {
     MAX_IN_CONNECTIONS_PER_IP => 4, # several nodes may share one IP (NAT); duplicates are detected by version nonce
     MAX_RPC_CONNECTIONS     => 10,
     MAX_REST_CONNECTIONS    => 10,
+    MAX_ADDRESSES_PER_REQUEST => 20, # for a rest request about a list of addresses
     MAX_ADDR_PEERS          => 50,
     ANNOUNCE_MAX_FAILS      => 3, # do not announce peers with this many failed connects since last success
     PEER_PROBE_PERIOD       => 15, # sec, min interval between starting reachability probes of idle peers

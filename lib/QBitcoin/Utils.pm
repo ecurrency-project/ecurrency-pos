@@ -13,10 +13,13 @@ our @EXPORT_OK = qw(
     get_address_utxo
     address_received
     address_balance
-    address_stats
+    addresses_received
+    addresses_balance
+    addresses_stats
     tokens_received
     tokens_balance
     all_tokens_balance
+    addresses_tokens_balance
     get_tokens_txs
     get_tokens_info
     create_txo
@@ -44,6 +47,8 @@ use constant {
 };
 
 use constant MAX_TXO_PER_ADDRESS => 10_000;
+# An sql statement has a limit for the number of bound values (999 for old SQLite)
+use constant SQL_IN_LIMIT        => 500;
 
 my $SQL_IS_TOKEN_TRANSFER = "LENGTH(data) = 9 AND SUBSTR(data, 1, 1) = UNHEX('" . unpack("H2", TOKEN_TXO_TYPE_TRANSFER) . "')";
 my $SQL_TOKENS_TX_TYPES = "(" . join(",", @{&TOKENS_TX_TYPES}) . ")";
@@ -158,189 +163,226 @@ sub get_address_txs {
     return (\@txs_chain, \@txs_mempool);
 }
 
-sub address_stats {
-    my ($address) = @_;
-    my $scripthash = eval { scripthash_by_address($address) }
-        or return undef;
-    my ($funded_sum, $funded_cnt, $spent_sum, $spent_cnt, $tx_cnt) = (0,0,0,0,0);
+# The address functions below are calculated for a list of addresses at once: the scripts
+# are searched and the outputs are summed in the database by one query for all of them,
+# and the blocks and the mempool in memory are passed once.
+
+# Returns { address => scripthash }, incorrect addresses are skipped
+sub _scripthashes {
+    my ($addresses) = @_;
+    my %scripthash;
+    foreach my $address (@$addresses) {
+        my $scripthash = eval { scripthash_by_address($address) }
+            or next;
+        $scripthash{$address} = $scripthash;
+    }
+    return \%scripthash;
+}
+
+# Returns { script id in the database => scripthash } for the scripts which are stored
+sub _stored_scripts {
+    my @scripthashes = @_;
+    my %stored;
+    while (my @chunk = splice(@scripthashes, 0, SQL_IN_LIMIT)) {
+        $stored{$_->{id}} = $_->{hash} foreach QBitcoin::RedeemScript->fetch(hash => \@chunk);
+    }
+    return \%stored;
+}
+
+# Run the query with ":scripts" replaced by the list of the script ids; this list must be
+# the first of the bound values in the query
+sub _select_by_scripts {
+    my ($sql, $stored, @values) = @_;
+    my @script_ids = keys %$stored;
+    my @result;
+    while (my @chunk = splice(@script_ids, 0, SQL_IN_LIMIT)) {
+        push @result, dbh->selectall_array($sql =~ s/:scripts/join(",", ("?") x @chunk)/er, undef, @chunk, @values);
+    }
+    return @result;
+}
+
+sub _by_address {
+    my ($scripthash, $value) = @_;
+    return { map { $_ => $value->{$scripthash->{$_}} } keys %$scripthash };
+}
+
+# Add the inputs and the outputs of the transaction to the stats of their addresses,
+# $stats is { scripthash => [ funded_sum, funded_cnt, spent_sum, spent_cnt, tx_cnt ] }
+sub _count_tx {
+    my ($stats, $tx) = @_;
+    my %involved;
+    foreach my $in (@{$tx->in}) {
+        my $address_stats = $stats->{$in->{txo}->scripthash}
+            or next;
+        $address_stats->[2] += $in->{txo}->value;
+        $address_stats->[3]++;
+        $involved{$in->{txo}->scripthash} = $address_stats;
+    }
+    foreach my $out (@{$tx->out}) {
+        my $address_stats = $stats->{$out->scripthash}
+            or next;
+        $address_stats->[0] += $out->value;
+        $address_stats->[1]++;
+        $involved{$out->scripthash} = $address_stats;
+    }
+    $_->[4]++ foreach values %involved;
+}
+
+# Returns { address => stats }, without incorrect addresses
+sub addresses_stats {
+    my ($addresses) = @_;
+    # funded_sum, funded_cnt, spent_sum, spent_cnt, tx_cnt
+    my $scripthash = _scripthashes($addresses);
+    my $chain = { map { $_ => [ 0, 0, 0, 0, 0 ] } values %$scripthash };
+    my %mempool = map { $_ => [ 0, 0, 0, 0, 0 ] } values %$scripthash;
     my $max_db_height = QBitcoin::Block->max_db_height;
     my $blockchain_height = QBitcoin::Block->blockchain_height // -1;
-    if (my $script = QBitcoin::RedeemScript->find(hash => $scripthash)) {
-        my $sql = "SELECT IFNULL(SUM(value), 0), COUNT(*), IFNULL(SUM(CASE WHEN tx_out IS NULL THEN 0 ELSE value END), 0), COUNT(tx_out), COUNT(DISTINCT tx_in)+COUNT(DISTINCT tx_out) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash = ?";
-        my ($result) = dbh->selectall_array($sql, undef, $script->id);
+    my $stored = _stored_scripts(keys %$chain);
+    my $sql = "SELECT scripthash, IFNULL(SUM(value), 0), COUNT(*), IFNULL(SUM(CASE WHEN tx_out IS NULL THEN 0 ELSE value END), 0), COUNT(tx_out), COUNT(DISTINCT tx_in)+COUNT(DISTINCT tx_out) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash IN (:scripts) GROUP BY scripthash";
+    foreach my $result (_select_by_scripts($sql, $stored)) {
+        my $script_id = shift @$result;
         # SUM() results come from the driver as strings (DECIMAL type); numify them
         # so JSON encoders render the stats as numbers
-        ($funded_sum, $funded_cnt, $spent_sum, $spent_cnt, $tx_cnt) = map { $_ + 0 } @$result;
-        # Calculate transactions with both inputs and outputs to this address
-        my ($res2) = dbh->selectall_array("SELECT COUNT(DISTINCT t1.tx_in) FROM `" . QBitcoin::TXO->TABLE . "` t1 JOIN `" . QBitcoin::TXO->TABLE . "` t2 ON (t1.tx_in = t2.tx_out AND t1.scripthash = t2.scripthash) WHERE t1.scripthash = ?", undef, $script->id);
-        $tx_cnt -= $res2->[0];
+        $chain->{$stored->{$script_id}} = [ map { $_ + 0 } @$result ];
+    }
+    # Calculate transactions with both inputs and outputs to this address
+    $sql = "SELECT t1.scripthash, COUNT(DISTINCT t1.tx_in) FROM `" . QBitcoin::TXO->TABLE . "` t1 JOIN `" . QBitcoin::TXO->TABLE . "` t2 ON (t1.tx_in = t2.tx_out AND t1.scripthash = t2.scripthash) WHERE t1.scripthash IN (:scripts) GROUP BY t1.scripthash";
+    foreach my $result (_select_by_scripts($sql, $stored)) {
+        $chain->{$stored->{$result->[0]}}->[4] -= $result->[1];
     }
     for (my $height = $max_db_height + 1; $height <= $blockchain_height; $height++) {
         my $block = QBitcoin::Block->best_block($height)
             or next;
-        foreach my $tx (@{$block->transactions}) {
-            my $tx_involved = 0;
-            foreach my $in (grep { $_->{txo}->scripthash eq $scripthash } @{$tx->in}) {
-                $spent_sum += $in->{txo}->value;
-                $spent_cnt++;
-                $tx_involved = 1;
-            }
-            foreach my $out (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-                $funded_sum += $out->value;
-                $funded_cnt++;
-                $tx_involved = 1;
-            }
-            $tx_cnt++ if $tx_involved;
+        _count_tx($chain, $_) foreach @{$block->transactions};
+    }
+    _count_tx(\%mempool, $_) foreach QBitcoin::Transaction->mempool_list();
+
+    my %result;
+    foreach my $address (keys %$scripthash) {
+        foreach my $stats ([ chain_stats => $chain ], [ mempool_stats => \%mempool ]) {
+            my ($funded_sum, $funded_cnt, $spent_sum, $spent_cnt, $tx_cnt) = @{$stats->[1]->{$scripthash->{$address}}};
+            $result{$address}->{$stats->[0]} = {
+                funded_txo_sum   => $funded_sum,
+                funded_txo_count => $funded_cnt,
+                spent_txo_sum    => $spent_sum,
+                spent_txo_count  => $spent_cnt,
+                tx_count         => $tx_cnt,
+            };
         }
     }
-    my ($mempool_funded_sum, $mempool_funded_cnt, $mempool_spent_sum, $mempool_spent_cnt, $mempool_tx_cnt) = (0,0,0,0,0);
-    foreach my $tx (QBitcoin::Transaction->mempool_list()) {
-        my $tx_involved = 0;
-        foreach my $in (grep { $_->{txo}->scripthash eq $scripthash } @{$tx->in}) {
-            $mempool_spent_sum += $in->{txo}->value;
-            $mempool_spent_cnt++;
-            $tx_involved = 1;
+    return \%result;
+}
+
+# Returns { address => value }, without incorrect addresses
+sub addresses_received {
+    my ($addresses, $minconf) = @_;
+    $minconf //= 0;
+    my $scripthash = _scripthashes($addresses);
+    my $value = { map { $_ => 0 } values %$scripthash };
+    my $max_db_height = QBitcoin::Block->max_db_height;
+    my $blockchain_height = QBitcoin::Block->blockchain_height // -1;
+    my $max_height = $blockchain_height - ($minconf ? $minconf - 1 : 0);
+    my $stored = _stored_scripts(keys %$value);
+    my @result;
+    if ($max_height < $max_db_height) {
+        my $sql = "SELECT scripthash, SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in = tx_in.id) WHERE scripthash IN (:scripts) AND tx_in.block_height <= ? GROUP BY scripthash";
+        @result = _select_by_scripts($sql, $stored, $max_height);
+    }
+    else {
+        my $sql = "SELECT scripthash, SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash IN (:scripts) GROUP BY scripthash";
+        @result = _select_by_scripts($sql, $stored);
+    }
+    # SUM() is fetched as a string, numify for JSON encoding
+    $value->{$stored->{$_->[0]}} = $_->[1] + 0 foreach @result;
+
+    my @txs = map { @{$_->transactions} }
+        grep { $_ } map { QBitcoin::Block->best_block($_) } $max_db_height + 1 .. $max_height;
+    push @txs, QBitcoin::Transaction->mempool_list() if !$minconf;
+    foreach my $tx (@txs) {
+        foreach my $out (@{$tx->out}) {
+            $value->{$out->scripthash} += $out->value if exists $value->{$out->scripthash};
         }
-        foreach my $out (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-            $mempool_funded_sum += $out->value;
-            $mempool_funded_cnt++;
-            $tx_involved = 1;
-        }
-        $mempool_tx_cnt++ if $tx_involved;
     }
 
-    return {
-        chain_stats   => {
-            funded_txo_sum   => $funded_sum,
-            funded_txo_count => $funded_cnt,
-            spent_txo_sum    => $spent_sum,
-            spent_txo_count  => $spent_cnt,
-            tx_count         => $tx_cnt,
-        },
-        mempool_stats => {
-            funded_txo_sum   => $mempool_funded_sum,
-            funded_txo_count => $mempool_funded_cnt,
-            spent_txo_sum    => $mempool_spent_sum,
-            spent_txo_count  => $mempool_spent_cnt,
-            tx_count         => $mempool_tx_cnt,
-        },
-    };
+    return _by_address($scripthash, $value);
 }
 
 sub address_received {
     my ($address, $minconf) = @_;
-    my $scripthash = eval { scripthash_by_address($address) }
-        or return undef;
-    my $value = 0;
-    my $max_db_height = QBitcoin::Block->max_db_height;
-    my $blockchain_height = QBitcoin::Block->blockchain_height // -1;
-    if (my $script = QBitcoin::RedeemScript->find(hash => $scripthash)) {
-        my $result;
-        if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
-            my $sql = "SELECT SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` tx_in ON (tx_in = tx_in.id) WHERE scripthash = ? AND tx_in.block_height <= ?";
-            ($result) = dbh->selectall_array($sql, undef, $script->id, $blockchain_height - $minconf + 1);
-        }
-        else {
-            my $sql = "SELECT SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash = ?";
-            ($result) = dbh->selectall_array($sql, undef, $script->id);
-        }
-        $value = $result->[0] // 0;
-        $value += 0; # SUM() is fetched as a string, numify for JSON encoding
-    }
-    if ($minconf && $blockchain_height - $minconf + 1 <= $max_db_height) {
-        return $value;
-    }
-
-    for (my $height = $max_db_height + 1; $height <= $blockchain_height - $minconf + 1; $height++) {
-        my $block = QBitcoin::Block->best_block($height)
-            or next;
-        foreach my $tx (@{$block->transactions}) {
-            $value += sum0 map { $_->value } grep { $_->scripthash eq $scripthash } @{$tx->out};
-        }
-    }
-    if (!$minconf) {
-        foreach my $tx (QBitcoin::Transaction->mempool_list()) {
-            $value += sum0 map { $_->value } grep { $_->scripthash eq $scripthash } @{$tx->out};
-        }
-    }
-
-    return $value;
+    return addresses_received([ $address ], $minconf)->{$address};
 }
 
-sub address_balance {
-    my ($address, $minconf) = @_;
-    my $scripthash = eval { scripthash_by_address($address) }
-        or return undef;
-    my $value = 0;
+# Returns { address => value }, without incorrect addresses
+sub addresses_balance {
+    my ($addresses, $minconf) = @_;
+    $minconf //= 0;
+    my $scripthash = _scripthashes($addresses);
+    my $value = { map { $_ => 0 } values %$scripthash };
     my $max_db_height = QBitcoin::Block->max_db_height;
     my $blockchain_height = QBitcoin::Block->blockchain_height // -1;
-    my %fresh_inputs;
-    if (my $script = QBitcoin::RedeemScript->find(hash => $scripthash)) {
-        my $result;
-        if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
-            my ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $blockchain_height - $minconf + 1 }, -sortby => 'id DESC', -limit => 1);
-            if (defined $last_tx) {
-                my $sql = "SELECT SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE tx_out IS NULL AND scripthash = ? AND tx_in <= ?";
-                ($result) = dbh->selectall_array($sql, undef, $script->id, $last_tx->{id});
-                # Store inputs that have not enough confirmations to exclude them later
-                my $fresh_inputs_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash = ? AND tx_out IS NULL AND tx_in > ?";
-                %fresh_inputs = map { $_->[0] => 1 } dbh->selectall_array($fresh_inputs_sql, undef, $script->id, $last_tx->{id});
-            }
-            else {
-                $result = [0];
-            }
-        }
-        else {
-            my $sql = "SELECT SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE tx_out IS NULL and scripthash = ?";
-            ($result) = dbh->selectall_array($sql, undef, $script->id);
-        }
-        $value = $result->[0] // 0;
-        $value += 0; # SUM() is fetched as a string, numify for JSON encoding
+    my $max_height = $blockchain_height - ($minconf ? $minconf - 1 : 0);
+    # Transactions which have not enough confirmations, their outputs are not counted
+    # and so are not subtracted when they are spent
+    my %fresh_tx;
+    my $stored = _stored_scripts(keys %$value);
+    my @result;
+    if ($max_height < $max_db_height) {
+        my ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $max_height }, -sortby => 'id DESC', -limit => 1);
+        my $last_id = $last_tx ? $last_tx->{id} : 0;
+        my $sql = "SELECT scripthash, SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash IN (:scripts) AND tx_out IS NULL AND tx_in <= ? GROUP BY scripthash";
+        @result = _select_by_scripts($sql, $stored, $last_id);
+        my $fresh_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash IN (:scripts) AND tx_out IS NULL AND tx_in > ?";
+        $fresh_tx{$_->[0]} = 1 foreach _select_by_scripts($fresh_sql, $stored, $last_id);
     }
+    else {
+        my $sql = "SELECT scripthash, SUM(value) FROM `" . QBitcoin::TXO->TABLE . "` WHERE scripthash IN (:scripts) AND tx_out IS NULL GROUP BY scripthash";
+        @result = _select_by_scripts($sql, $stored);
+    }
+    # SUM() is fetched as a string, numify for JSON encoding
+    $value->{$stored->{$_->[0]}} = $_->[1] + 0 foreach @result;
 
+    my @spends;
     for (my $height = $max_db_height + 1; $height <= $blockchain_height; $height++) {
         my $block = QBitcoin::Block->best_block($height)
             or next;
         foreach my $tx (@{$block->transactions}) {
-            foreach my $in (grep { $_->{txo}->scripthash eq $scripthash } @{$tx->in}) {
-                next if exists $fresh_inputs{$in->{txo}->tx_in};
-                my $first_spent = $in->{txo}->tx_out;
-                ($first_spent) = sort { $a cmp $b } map { $_->hash } $in->{txo}->spent_list unless $first_spent;
-                next if $first_spent && $first_spent ne $tx->hash;
-                $value -= $in->{txo}->value;
+            push @spends, map { [ $tx, $_->{txo} ] } grep { exists $value->{$_->{txo}->scripthash} } @{$tx->in};
+            my @out = grep { exists $value->{$_->scripthash} } @{$tx->out}
+                or next;
+            if ($height <= $max_height) {
+                $value->{$_->scripthash} += $_->value foreach @out;
             }
-            if (!$minconf || $height <= $blockchain_height - $minconf + 1) {
-                foreach my $out (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-                    $value += $out->value;
-                }
-            }
-            elsif (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-                $fresh_inputs{$tx->hash} = 1;
+            else {
+                $fresh_tx{$tx->hash} = 1;
             }
         }
     }
-
     foreach my $tx (QBitcoin::Transaction->mempool_list()) {
+        push @spends, map { [ $tx, $_->{txo} ] } grep { exists $value->{$_->{txo}->scripthash} } @{$tx->in};
+        my @out = grep { exists $value->{$_->scripthash} } @{$tx->out}
+            or next;
         if (!$minconf) {
-            foreach my $out (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-                $value += $out->value;
-            }
+            $value->{$_->scripthash} += $_->value foreach @out;
         }
-        elsif (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-            $fresh_inputs{$tx->hash} = 1;
+        else {
+            $fresh_tx{$tx->hash} = 1;
         }
     }
-    foreach my $tx (QBitcoin::Transaction->mempool_list()) {
-        foreach my $in (grep { $_->{txo}->scripthash eq $scripthash } @{$tx->in}) {
-            next if exists $fresh_inputs{$in->{txo}->tx_in};
-            my $first_spent = $in->{txo}->tx_out;
-            ($first_spent) = sort { $a cmp $b } map { $_->hash } $in->{txo}->spent_list unless $first_spent;
-            next if $first_spent && $first_spent ne $tx->hash;
-            $value -= $in->{txo}->value;
-        }
+    foreach (@spends) {
+        my ($tx, $txo) = @$_;
+        next if exists $fresh_tx{$txo->tx_in};
+        my $first_spent = $txo->tx_out;
+        ($first_spent) = sort { $a cmp $b } map { $_->hash } $txo->spent_list unless $first_spent;
+        next if $first_spent && $first_spent ne $tx->hash;
+        $value->{$txo->scripthash} -= $txo->value;
     }
 
-    return $value;
+    return _by_address($scripthash, $value);
+}
+
+sub address_balance {
+    my ($address, $minconf) = @_;
+    return addresses_balance([ $address ], $minconf)->{$address};
 }
 
 sub _add_token_data {
@@ -615,129 +657,117 @@ sub tokens_balance {
     return $value;
 }
 
-sub all_tokens_balance {
-    my ($address, $minconf) = @_;
-    my $scripthash = eval { scripthash_by_address($address) }
-        or return undef;
-    my %value;
+# The token balances of the addresses, { scripthash => { token hash => value } }, without the token outputs
+# which the transaction spends. $fresh_inputs has the transactions whose outputs are not counted in the balances
+sub _tokens_spent {
+    my ($value, $fresh_inputs, $token_hash_by_id, $tx) = @_;
+    foreach my $in (@{$tx->in}) {
+        my $txo = $in->{txo};
+        my $address_value = $value->{$txo->scripthash}
+            or next;
+        next unless $txo->is_token_transfer;
+        next if exists $fresh_inputs->{$txo->tx_in};
+        my $first_spent = $txo->tx_out;
+        ($first_spent) = sort { $a cmp $b } map { $_->hash } $txo->spent_list unless $first_spent;
+        next if $first_spent && $first_spent ne $tx->hash;
+        # Decrease value if it was correct tokens output, i.e if $txo->tx_in is tokens transaction with correct token id
+        my $tokens;
+        if (my $tx_in = QBitcoin::Transaction->get($txo->tx_in)) {
+            next unless $tx_in->is_tokens;
+            $tokens = $tx_in->token_hash || $tx_in->hash;
+        }
+        else {
+            my ($tx_in) = QBitcoin::Transaction->fetch(hash => $txo->tx_in);
+            next if !is_tokens_type($tx_in->{tx_type});
+            if ($tx_in->{token_id}) {
+                $tokens = $token_hash_by_id->{$tx_in->{token_id}}
+                    or next;
+            }
+            else {
+                $tokens = $tx_in->{hash};
+            }
+        }
+        $address_value->{$tokens} -= unpack("Q<", substr($txo->data, 1, 8));
+    }
+}
+
+# The same with the token outputs of the transaction, if it has enough confirmations;
+# otherwise the transaction is added to $fresh_inputs
+sub _tokens_received {
+    my ($value, $fresh_inputs, $tx, $confirmed) = @_;
+    $tx->is_tokens
+        or return;
+    my @out = grep { exists $value->{$_->scripthash} } @{$tx->out}
+        or return;
+    if ($confirmed) {
+        foreach my $out (grep { $_->is_token_transfer } @out) {
+            $value->{$out->scripthash}->{$tx->token_hash || $tx->hash} += unpack("Q<", substr($out->data, 1, 8));
+        }
+    }
+    else {
+        $fresh_inputs->{$tx->hash} = 1;
+    }
+}
+
+# Returns { address => { token hash => value } }, without incorrect addresses
+sub addresses_tokens_balance {
+    my ($addresses, $minconf) = @_;
+    $minconf //= 0;
+    my $scripthash = _scripthashes($addresses);
+    my $value = { map { $_ => {} } values %$scripthash };
     my %token_hash_by_id;
     my $max_db_height = QBitcoin::Block->max_db_height;
     my $blockchain_height = QBitcoin::Block->blockchain_height // -1;
+    my $max_height = $blockchain_height - ($minconf ? $minconf - 1 : 0);
     my %fresh_inputs;
-    if (my $script = QBitcoin::RedeemScript->find(hash => $scripthash)) {
-        my @result;
-        my $last_tx;
-        my %value_by_id;
-        state $unpack_value = _unpack_data_value();
-        if ($minconf && $blockchain_height - $minconf + 1 < $max_db_height) {
-            ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $blockchain_height - $minconf + 1 }, -sortby => 'id DESC', -limit => 1);
-        }
-        my $sql = "SELECT IFNULL(tx_in.token_id, tx_in.id) AS token_id, SUM($unpack_value) AS value FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE tx_out IS NULL AND scripthash = ? AND tx_in.tx_type IN $SQL_TOKENS_TX_TYPES AND $SQL_IS_TOKEN_TRANSFER";
-        if (defined $last_tx) {
-            $sql .= " AND tx_in <= ?";
-            $sql .= " GROUP BY token_id";
-            @result = dbh->selectall_array($sql, undef, $script->id, $last_tx->{id});
-            # Store inputs that have not enough confirmations to exclude them later
-            my $fresh_inputs_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash = ? AND tx_out IS NULL AND tx_in > ?";
-            %fresh_inputs = map { $_->[0] => 1 } dbh->selectall_array($fresh_inputs_sql, undef, $script->id, $last_tx->{id});
-        }
-        else {
-            $sql .= " GROUP BY token_id";
-            @result = dbh->selectall_array($sql, undef, $script->id);
-        }
-        foreach my $result (@result) {
-            $value_by_id{$result->[0]} = $result->[1]+0;
-        }
-        if (%value_by_id) {
-            my @token_txs = QBitcoin::Transaction->fetch(
-                tx_type => TX_TYPE_TOKENS,
-                id      => [ keys %value_by_id ],
-            );
-            foreach my $token_tx (@token_txs) {
-                $token_hash_by_id{$token_tx->{id}} = $token_tx->{hash};
-                $value{$token_tx->{hash}} = $value_by_id{$token_tx->{id}};
-            }
-        }
+    my $stored = _stored_scripts(keys %$value);
+    my @result;
+    state $unpack_value = _unpack_data_value();
+    my $sql = "SELECT scripthash, IFNULL(tx_in.token_id, tx_in.id), SUM($unpack_value) FROM `" . QBitcoin::TXO->TABLE . "` AS txo JOIN `" . QBitcoin::Transaction->TABLE . "` AS tx_in ON (tx_in.id = txo.tx_in) WHERE scripthash IN (:scripts) AND tx_out IS NULL AND tx_in.tx_type IN $SQL_TOKENS_TX_TYPES AND $SQL_IS_TOKEN_TRANSFER";
+    my $group_by = "GROUP BY scripthash, IFNULL(tx_in.token_id, tx_in.id)";
+    if ($max_height < $max_db_height) {
+        my ($last_tx) = QBitcoin::Transaction->fetch(block_height => { '<=', $max_height }, -sortby => 'id DESC', -limit => 1);
+        my $last_id = $last_tx ? $last_tx->{id} : 0;
+        @result = _select_by_scripts("$sql AND tx_in <= ? $group_by", $stored, $last_id);
+        # Store inputs that have not enough confirmations to exclude them later
+        my $fresh_inputs_sql = "SELECT hash FROM `" . QBitcoin::TXO->TABLE . "` JOIN `" . QBitcoin::Transaction->TABLE . "` ON (id = tx_in) WHERE scripthash IN (:scripts) AND tx_out IS NULL AND tx_in > ?";
+        $fresh_inputs{$_->[0]} = 1 foreach _select_by_scripts($fresh_inputs_sql, $stored, $last_id);
+    }
+    else {
+        @result = _select_by_scripts("$sql $group_by", $stored);
+    }
+    my @token_ids = keys %{{ map { $_->[1] => 1 } @result }};
+    while (my @chunk = splice(@token_ids, 0, SQL_IN_LIMIT)) {
+        my @token_txs = QBitcoin::Transaction->fetch(
+            tx_type => TX_TYPE_TOKENS,
+            id      => \@chunk,
+        );
+        $token_hash_by_id{$_->{id}} = $_->{hash} foreach @token_txs;
+    }
+    foreach my $result (@result) {
+        my ($script_id, $token_id, $amount) = @$result;
+        my $token_hash = $token_hash_by_id{$token_id}
+            or next;
+        $value->{$stored->{$script_id}}->{$token_hash} = $amount + 0;
     }
 
     for (my $height = $max_db_height + 1; $height <= $blockchain_height; $height++) {
         my $block = QBitcoin::Block->best_block($height)
             or next;
         foreach my $tx (@{$block->transactions}) {
-            foreach my $in (grep { $_->{txo}->scripthash eq $scripthash && $_->{txo}->is_token_transfer } @{$tx->in}) {
-                next if exists $fresh_inputs{$in->{txo}->tx_in};
-                my $first_spent = $in->{txo}->tx_out;
-                ($first_spent) = sort { $a cmp $b } map { $_->hash } $in->{txo}->spent_list unless $first_spent;
-                next if $first_spent && $first_spent ne $tx->hash;
-                # Decrease value if it was correct tokens output, i.e if $_->{txo}->tx_in is tokens transaction with correct token id
-                my $tokens;
-                if (my $tx_in = QBitcoin::Transaction->get($in->{txo}->tx_in)) {
-                    next unless $tx_in->is_tokens;
-                    $tokens = $tx_in->token_hash || $tx_in->hash;
-                }
-                else {
-                    my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                    next if !is_tokens_type($tx_in->{tx_type});
-                    if ($tx_in->{token_id}) {
-                        $tokens = $token_hash_by_id{$tx_in->{token_id}}
-                            or next;
-                    }
-                    else {
-                        $tokens = $tx_in->{hash};
-                    }
-                }
-                $value{$tokens} -= unpack("Q<", substr($in->{txo}->data, 1, 8));
-            }
-            if ($tx->is_tokens) {
-                if (!$minconf || $height <= $blockchain_height - $minconf + 1) {
-                    foreach my $out (grep { $_->scripthash eq $scripthash && $_->is_token_transfer } @{$tx->out}) {
-                        $value{$tx->token_hash || $tx->hash} += unpack("Q<", substr($out->data, 1, 8));
-                    }
-                }
-                elsif (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-                    $fresh_inputs{$tx->hash} = 1;
-                }
-            }
+            _tokens_spent($value, \%fresh_inputs, \%token_hash_by_id, $tx);
+            _tokens_received($value, \%fresh_inputs, $tx, $height <= $max_height);
         }
     }
-    foreach my $tx (grep { $_->is_tokens } QBitcoin::Transaction->mempool_list()) {
-        if (!$minconf) {
-            foreach my $out (grep { $_->scripthash eq $scripthash && $_->is_token_transfer } @{$tx->out}) {
-                $value{$tx->token_hash || $tx->hash} += unpack("Q<", substr($out->data, 1, 8));
-            }
-        }
-        elsif (grep { $_->scripthash eq $scripthash } @{$tx->out}) {
-            $fresh_inputs{$tx->hash} = 1;
-        }
-    }
-    foreach my $tx (QBitcoin::Transaction->mempool_list()) {
-        foreach my $in (grep { $_->{txo}->scripthash eq $scripthash && $_->{txo}->is_token_transfer } @{$tx->in}) {
-            next if exists $fresh_inputs{$in->{txo}->tx_in};
-            my $first_spent = $in->{txo}->tx_out;
-            ($first_spent) = sort { $a cmp $b } map { $_->hash } $in->{txo}->spent_list unless $first_spent;
-            next if $first_spent && $first_spent ne $tx->hash;
-            # Decrease value if it was correct tokens output, i.e if $_->{txo}->tx_in is tokens transaction with correct token id
-            my $tokens;
-            if (my $tx_in = QBitcoin::Transaction->get($in->{txo}->tx_in)) {
-                next unless $tx_in->is_tokens;
-                $tokens = $tx_in->token_hash || $tx_in->hash;
-            }
-            else {
-                my ($tx_in) = QBitcoin::Transaction->fetch(hash => $in->{txo}->tx_in);
-                next if !is_tokens_type($tx_in->{tx_type});
-                if ($tx_in->{token_id}) {
-                    $tokens = $token_hash_by_id{$tx_in->{token_id}}
-                        or next;
-                }
-                else {
-                    $tokens = $tx_in->{hash};
-                }
-            }
-            $value{$tokens} -= unpack("Q<", substr($in->{txo}->data, 1, 8));
-        }
-    }
+    _tokens_received($value, \%fresh_inputs, $_, !$minconf) foreach QBitcoin::Transaction->mempool_list();
+    _tokens_spent($value, \%fresh_inputs, \%token_hash_by_id, $_) foreach QBitcoin::Transaction->mempool_list();
 
-    return \%value;
+    return _by_address($scripthash, $value);
+}
+
+sub all_tokens_balance {
+    my ($address, $minconf) = @_;
+    return addresses_tokens_balance([ $address ], $minconf)->{$address};
 }
 
 sub _matched_token {

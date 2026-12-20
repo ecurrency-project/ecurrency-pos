@@ -22,7 +22,7 @@ use QBitcoin::Protocol;
 use QBitcoin::Block;
 use QBitcoin::Transaction;
 use QBitcoin::ProtocolState qw(blockchain_synced);
-use QBitcoin::Utils qw(tokens_balance tokens_received all_tokens_balance get_tokens_txs);
+use QBitcoin::Utils qw(tokens_balance tokens_received all_tokens_balance addresses_tokens_balance get_tokens_txs);
 
 #$config->{debug} = 1;
 $config->{regtest} = 1;
@@ -137,6 +137,14 @@ is(tokens_balance($address1, $create_contract2->hash, 0), 400, "Balance on contr
 is(tokens_received($address1, $create_contract->hash, 0), 4000, "Received on first address");
 my $balance = all_tokens_balance($address1, 0);
 is_deeply($balance, { $create_contract->hash => 2000, $create_contract2->hash => 400 }, "All tokens balance");
+my $address2 = address_by_hash($tx_ok1->out->[0]->scripthash);
+my $address3 = address_by_hash($create_contract2->out->[0]->scripthash);
+my %all_balances = (
+    $address1 => { $create_contract->hash => 2000, $create_contract2->hash => 400 },
+    $address2 => { $create_contract->hash => 3000 },
+    $address3 => { $create_contract2->hash => 1600 },
+);
+is_deeply(addresses_tokens_balance([ $address1, $address2, $address3 ], 0), \%all_balances, "All tokens balance for a list of addresses");
 
 # confirm transactions
 ok(send_block(2, "a2", "a1", 150, $create_contract, $tx_ok1, $tx_ok2), "Confirm transactions");
@@ -171,6 +179,7 @@ is(tokens_balance(address_by_hash($tx_ok1->out->[0]->scripthash), $create_contra
 is(tokens_received($address1, $create_contract->hash, 0), 4000, "Received on first address");
 my $balance2 = all_tokens_balance($address1, 0);
 is_deeply($balance2, { $create_contract->hash => 2000, $create_contract2->hash => 400 }, "All tokens balance");
+is_deeply(addresses_tokens_balance([ $address1, $address2, $address3 ], 0), \%all_balances, "All tokens balance for a list of addresses");
 my ($txs2_chain, $txs2_mempool) = get_tokens_txs($address1, $create_contract->hash);
 is_deeply($txs2_chain, [[ $tx_ok2->hash, -1000, 2 ], [ $tx_ok1->hash, -1000, 2 ], [ $create_contract->hash, 4000, 2 ]], "Get tokens txs from chain");
 
