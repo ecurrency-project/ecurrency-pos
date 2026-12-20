@@ -32,7 +32,7 @@ use QBitcoin::Wallet;
 use QBitcoin::Transaction;
 use QBitcoin::Block;
 use QBitcoin::TXO;
-use QBitcoin::Utils qw(get_address_txs get_address_utxo address_stats all_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
+use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo address_stats all_tokens_balance get_tokens_txs get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
 use QBitcoin::Crypto qw(pk_import pk_alg generate_keypair);
 use QBitcoin::Generate;
 use QBitcoin::Generate::Control;
@@ -42,11 +42,6 @@ use QBitcoin::ConnectionList;
 use Bitcoin::Block;
 use Bitcoin::Serialized;
 use parent qw(QBitcoin::HTTP);
-
-use constant {
-    FALSE => Cpanel::JSON::XS::false,
-    TRUE  => Cpanel::JSON::XS::true,
-};
 
 use constant DEBUG_REST => 0;
 

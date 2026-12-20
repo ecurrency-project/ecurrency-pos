@@ -27,14 +27,7 @@ use constant ERR_CODES => {
 
 use constant ERR_CODES;
 
-use Cpanel::JSON::XS;
-use constant {
-    FALSE => Cpanel::JSON::XS::false,
-    TRUE  => Cpanel::JSON::XS::true,
-};
-
 use Exporter qw(import);
 our @EXPORT = keys %{&ERR_CODES};
-push @EXPORT, qw(FALSE TRUE);
 
 1;

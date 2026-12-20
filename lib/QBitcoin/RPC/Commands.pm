@@ -32,7 +32,7 @@ use QBitcoin::Generate::Control;
 use QBitcoin::Protocol;
 use QBitcoin::Peer;
 use QBitcoin::ConnectionList;
-use QBitcoin::Utils qw(get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
+use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
 use QBitcoin::MinFee qw(FEE_LINEAR_SIZE);
 use Bitcoin::Serialized;
 use Bitcoin::Block;

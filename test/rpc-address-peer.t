@@ -9,6 +9,7 @@ use FindBin '$Bin';
 use lib ("$Bin/../lib", "$Bin/lib");
 
 use Test::More;
+use Cpanel::JSON::XS;
 use QBitcoin::Test::ORM;
 use QBitcoin::Const;
 use QBitcoin::RPC::Const;

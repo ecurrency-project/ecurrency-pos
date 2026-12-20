@@ -7,6 +7,8 @@ use feature 'state';
 
 use Exporter qw(import);
 our @EXPORT_OK = qw(
+    TRUE
+    FALSE
     get_address_txs
     get_address_utxo
     address_received
@@ -22,6 +24,7 @@ our @EXPORT_OK = qw(
     check_tx_tokens_balance
 );
 
+use Cpanel::JSON::XS;
 use List::Util qw(sum0 min max);
 use QBitcoin::Log;
 use QBitcoin::Const;
@@ -34,6 +37,11 @@ use QBitcoin::Block;
 use QBitcoin::Mempool;
 use QBitcoin::MinFee qw(min_fee MIN_FEE FEE_LINEAR_SIZE);
 use QBitcoin::ProtocolState qw(blockchain_synced mempool_synced);
+
+use constant {
+    FALSE => Cpanel::JSON::XS::false,
+    TRUE  => Cpanel::JSON::XS::true,
+};
 
 use constant MAX_TXO_PER_ADDRESS => 10_000;
 

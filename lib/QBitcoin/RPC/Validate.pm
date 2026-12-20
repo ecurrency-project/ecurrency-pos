@@ -12,6 +12,8 @@ use QBitcoin::BlockchainParams;
 use QBitcoin::Address qw(wif_to_pk pubkeyhash_by_str);
 use QBitcoin::Password;
 use QBitcoin::Accessors qw(mk_accessors);
+use QBitcoin::Utils qw(TRUE FALSE);
+use QBitcoin::Log;
 
 mk_accessors(qw(validate_message));
 
