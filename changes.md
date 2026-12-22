@@ -1,5 +1,15 @@
 # Changes
 
+## 0.6.1 (2026-12-22)
+
+- Move TRUE and FALSE constants from QBitcoin::RPC::Const to QBitcoin::Utils
+- Report token_supply and permissions
+- Show the permissions of a token output whose attributes follow them in the unspent lists
+- Do not report a token transfer as a token in the token info
+- Stats for a list of addresses by one rest request /api/addresses/<list>, the balance, the received amount and the stats are calculated for all the addresses at once
+- No reorg penalty for our own blocks: the penalty is calculated for the part of the branch from the fork up to the last block received from a peer
+- Request blocks by locators from a peer if no block of a peer got into the best branch for 2 * FORCE_BLOCKS slots
+
 ## 0.6.0 (2026-12-15)
 
 - Estimate the fee rate by the transaction size as min_fee of the next block with the transaction
