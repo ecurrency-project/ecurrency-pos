@@ -34,6 +34,10 @@ mk_accessors(ATTR);
 
 my $JSON = Cpanel::JSON::XS->new;
 
+# Do not unpack a compressed request into more than we accept uncompressed:
+# decoded_content() returns undef for such a request
+$HTTP::Message::MAXIMUM_BODY_SIZE = READ_BUFFER_SIZE;
+
 sub direction() { DIR_IN }
 sub startup()   {}
 sub type        { PROTOCOL2NAME->{shift->type_id} }
@@ -57,7 +61,13 @@ sub receive {
     $self->update_time = time();
     $self->connection->recvbuf =~ /\n\r?\n/s
         or return 0;
-    my $http_request = HTTP::Request->parse($self->connection->recvbuf);
+    # URI->new() dies on some malformed uri, such as "geo:x" for URI before 5.40
+    my $http_request = eval { HTTP::Request->parse($self->connection->recvbuf) };
+    if (!$http_request) {
+        Warningf("Can't parse http request from %s: %s", $self->connection->ip, $@ =~ s/\s+\z//r);
+        $self->connection->recvbuf = "";
+        return $self->response_error("Invalid request", ERR_INVALID_REQUEST);
+    }
     my $length = $http_request->headers->content_length;
     return 0 if defined($length) && length($http_request->content) < $length;
     my $request = $self->connection->recvbuf;
@@ -68,6 +78,9 @@ sub receive {
         # closing a socket with unread data may destroy the response on its way to the client
         return $self->response_overloaded;
     }
+    # Broken compressed content, or it exceeds the limit
+    defined($http_request->decoded_content)
+        or return $self->response_error("Invalid request body", ERR_INVALID_REQUEST);
     if ($self->request_is_read_only($http_request)) {
         if (QBitcoin::Fork->dispatch($self->connection, $request)) {
             # A snapshot worker processes the request, now or when one is free,

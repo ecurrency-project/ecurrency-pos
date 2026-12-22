@@ -15,6 +15,7 @@ use MIME::Base64 qw(decode_base64);
 use HTTP::Headers;
 use HTTP::Response;
 use QBitcoin::Const;
+use QBitcoin::RPC::Const;
 use QBitcoin::Config;
 use QBitcoin::BlockchainParams;
 use QBitcoin::Log;
@@ -717,7 +718,7 @@ sub http_response {
 sub response_error {
     my $self = shift;
     my ($message, $code, $result) = @_;
-    return $self->http_response(500, $message, $result);
+    return $self->http_response($code == ERR_INVALID_REQUEST ? 400 : 500, $message, $result);
 }
 
 sub response_overloaded {
