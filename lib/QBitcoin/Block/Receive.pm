@@ -36,6 +36,9 @@ my @best_block;
 my %descendant;
 my $HEIGHT;
 my $MIN_INCORE_HEIGHT;
+# The best branch from this height up has only the blocks of this node itself: generated here
+# or loaded from the database, not received from a peer. The reorg penalty does not protect them.
+my $OWN_BRANCH_HEIGHT = 0;
 
 END {
     # free structures
@@ -200,9 +203,24 @@ sub receive {
                 $new_best->height - 1, max_checkpoint_height());
             return 0;
         }
-        if ($best_block[$HEIGHT]->weight + $best_block[$HEIGHT]->reorg_penalty($new_best->prev_block) >= $self->weight) {
-            Debugf("Alternate branch has weight %Lu more than current %Lu but prevent switching because of reorg penalty for %u levels", $self->weight, $best_block[$HEIGHT]->weight, $HEIGHT - $new_best->height + 1);
-            return 0;
+        # The reorg penalty protects the blocks which the other nodes built: it is calculated for
+        # the part of our branch from the fork up to the last block received from a peer, as if
+        # this block were the best one. Nobody but us may be on our own blocks above it, so they
+        # add their weight to the branch, but no penalty: a heavier branch of the peers replaces
+        # them as is. Otherwise a node which did not get the blocks of the peers for a while
+        # (network, wrong clock) and built its own branch meanwhile would never return to the
+        # branch of the network.
+        if ($new_best->height < $OWN_BRANCH_HEIGHT) {
+            my $peer_height = $OWN_BRANCH_HEIGHT - 1 < $HEIGHT ? $OWN_BRANCH_HEIGHT - 1 : $HEIGHT;
+            # the block is stored if it is not in memory already
+            my $peer_block = $best_block[$peer_height] // $class->find(height => $peer_height) // $best_block[$HEIGHT];
+            if ($best_block[$HEIGHT]->weight + $peer_block->reorg_penalty($new_best->prev_block) >= $self->weight) {
+                Debugf("Alternate branch has weight %Lu more than current %Lu but prevent switching because of reorg penalty for %u levels", $self->weight, $best_block[$HEIGHT]->weight, $peer_height - $new_best->height + 1);
+                return 0;
+            }
+        }
+        elsif ($HEIGHT - $new_best->height + 1 >= INCORE_LEVELS) {
+            Infof("No reorg penalty for %u levels of our own blocks", $HEIGHT - $new_best->height + 1);
         }
         Infof("Check alternate branch started with block %s height %u with weight %Lu (current best weight %Lu)",
             $new_best->hash_str, $new_best->height, $self->weight, $self->best_weight);
@@ -281,11 +299,15 @@ sub receive {
     # structurally here (no generation logic) to keep receive() isolated; generate() decides
     # whether the slot is actually in the past and worth contesting.
     my $contest_level;
+    # Our own blocks which replace the blocks of a peer start our part of the branch not lower
+    # than at the fork: what is below may be loaded from the database and is not known as ours
+    $OWN_BRANCH_HEIGHT = $new_best->height if $OWN_BRANCH_HEIGHT > $new_best->height;
     for (my $bl = $new_best; $bl; $bl = $bl->next_block) {
         if (!defined($contest_level) && timeslot($bl->time) > $last_stake_slot) {
             $contest_level = $bl->height;
         }
         $best_block[$bl->height] = $bl;
+        $OWN_BRANCH_HEIGHT = $bl->height + 1 if $bl->received_from;
     }
     if (blockchain_synced() && !$loaded && $self->received_from && $contest_level) {
         QBitcoin::Generate::Control->generate_level($contest_level);
