@@ -15,7 +15,7 @@ use QBitcoin::IP qw(ip_str ip_port_str parse_addr_port sockaddr_to_ip_port pack_
 use QBitcoin::Peer;
 use QBitcoin::Connection qw(socket_set_blocking);
 use QBitcoin::ConnectionList;
-use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced btc_synced sync_peer last_qbt_data_time);
+use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced btc_synced sync_peer last_qbt_data_time last_peer_block_time);
 use QBitcoin::CheckPoints qw(max_checkpoint_height);
 use QBitcoin::Generate;
 use QBitcoin::Coins;
@@ -186,6 +186,7 @@ sub main_loop {
         mempool_synced(1);
         blockchain_synced(1);
         last_qbt_data_time(time());
+        last_peer_block_time(time());
     }
     # Fill the pubkey column for wallet rows created before it existed (needs the
     # plaintext keys, so it only covers unencrypted rows)
@@ -333,6 +334,7 @@ sub main_loop {
         cleanup_peers();
         QBitcoin::Generate->cleanup_delegations();
         check_blockchain_alive();
+        check_peer_blocks();
         check_sync_peer();
 
         my @connections = QBitcoin::ConnectionList->list;
@@ -731,6 +733,46 @@ sub check_blockchain_alive {
     }
 }
 
+# No block of a peer got into our best branch for a long time. Either nobody but us generates
+# blocks, or the blocks of the network do not reach us (e.g. our clock is behind, and the
+# announces of the peers are ignored as too early) and we build a branch of our own. The known
+# weights of the peers do not tell these cases apart, so ask a peer for the blocks above our
+# locators: it sends the branch we do not have, and our own blocks are not protected from it
+# by the reorg penalty (see QBitcoin::Block::Receive). The blockchain remains synced, and the
+# generation goes on: the peer may have nothing new for us.
+sub check_peer_blocks {
+    return unless blockchain_synced();
+    return unless last_peer_block_time();
+    return if time() - last_peer_block_time() <= 2 * FORCE_BLOCKS * BLOCK_INTERVAL;
+    my $peer = best_weight_peer()
+        or return;
+    return if $peer->syncing || $peer->wait_btc_sync;
+    Infof("No blocks of peers in the best branch for %u seconds, request blocks from %s",
+        time() - last_peer_block_time(), $peer->peer->id);
+    $peer->request_blocks();
+    $peer->syncing(1);
+    last_peer_block_time(time()); # the next request is after the same period
+}
+
+# The peer to request blocks from: prefer highest has_weight, then lowest ping_avg_ms
+sub best_weight_peer {
+    my $best;
+    foreach my $connection (grep { $_->type_id == PROTOCOL_QBITCOIN && $_->state == STATE_CONNECTED } QBitcoin::ConnectionList->list()) {
+        my $proto = $connection->protocol;
+        next unless $proto->greeted;
+        next unless defined $proto->has_weight;
+        next if ($connection->peer->reputation // 0) < QBitcoin::Peer::MIN_REPUTATION;
+        if (!$best
+            || ($proto->has_weight // -1) > ($best->has_weight // -1)
+            || ($proto->has_weight // -1) == ($best->has_weight // -1)
+                && ($proto->peer->ping_avg_ms // 9999) < ($best->peer->ping_avg_ms // 9999))
+        {
+            $best = $proto;
+        }
+    }
+    return $best;
+}
+
 my $sync_peer_since = 0; # moment the current sync peer was selected; a fresh selection resets the timeout
 sub check_sync_peer {
     if (blockchain_synced()) {
@@ -751,21 +793,7 @@ sub check_sync_peer {
             return;
         }
     }
-    # Select new sync peer: prefer highest has_weight, then lowest ping_avg_ms
-    my $best;
-    foreach my $connection (grep { $_->type_id == PROTOCOL_QBITCOIN && $_->state == STATE_CONNECTED } QBitcoin::ConnectionList->list()) {
-        my $proto = $connection->protocol;
-        next unless $proto->greeted;
-        next unless defined $proto->has_weight;
-        next if ($connection->peer->reputation // 0) < QBitcoin::Peer::MIN_REPUTATION;
-        if (!$best
-            || ($proto->has_weight // -1) > ($best->has_weight // -1)
-            || ($proto->has_weight // -1) == ($best->has_weight // -1)
-                && ($proto->peer->ping_avg_ms // 9999) < ($best->peer->ping_avg_ms // 9999))
-        {
-            $best = $proto;
-        }
-    }
+    my $best = best_weight_peer();
     if ($best) {
         Infof("Selected sync peer %s (weight %Lu, ping %s ms)", $best->peer->id,
             $best->has_weight // 0, $best->peer->ping_avg_ms // "?");

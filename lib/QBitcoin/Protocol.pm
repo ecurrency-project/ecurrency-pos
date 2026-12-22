@@ -52,7 +52,7 @@ use QBitcoin::Config;
 use QBitcoin::BlockchainParams;
 use QBitcoin::Log;
 use QBitcoin::Accessors qw(mk_accessors);
-use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced btc_synced sync_peer last_qbt_data_time);
+use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced btc_synced sync_peer last_qbt_data_time last_peer_block_time);
 use QBitcoin::CheckPoints qw(max_checkpoint_height);
 use QBitcoin::Block;
 use QBitcoin::Transaction;
@@ -835,6 +835,7 @@ sub request_new_block {
                 Infof("Blockchain is synced");
                 blockchain_synced(1);
                 last_qbt_data_time(time());
+                last_peer_block_time(time());
                 sync_peer(undef);
                 if (!mempool_synced()) {
                     $self->request_mempool();

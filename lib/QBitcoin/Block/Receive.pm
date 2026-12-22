@@ -8,7 +8,7 @@ use QBitcoin::Log;
 use QBitcoin::Config;
 use QBitcoin::BlockchainParams;
 use QBitcoin::TXO;
-use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced skip_scripts);
+use QBitcoin::ProtocolState qw(mempool_synced blockchain_synced skip_scripts last_peer_block_time);
 use QBitcoin::CheckPoints qw(checkpoint_hash max_checkpoint_height prev_checkpoint_height);
 use QBitcoin::Transaction;
 use QBitcoin::ConnectionList;
@@ -307,7 +307,10 @@ sub receive {
             $contest_level = $bl->height;
         }
         $best_block[$bl->height] = $bl;
-        $OWN_BRANCH_HEIGHT = $bl->height + 1 if $bl->received_from;
+        if ($bl->received_from) {
+            $OWN_BRANCH_HEIGHT = $bl->height + 1;
+            last_peer_block_time(time());
+        }
     }
     if (blockchain_synced() && !$loaded && $self->received_from && $contest_level) {
         QBitcoin::Generate::Control->generate_level($contest_level);
