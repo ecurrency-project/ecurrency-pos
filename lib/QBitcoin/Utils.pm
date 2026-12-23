@@ -1169,6 +1169,11 @@ sub check_tx_tokens_balance {
 # block. New transactions hold min_fee up, so only the economical estimate counts on this
 # reduction; the conservative one is not less than the rate needed after the best block
 # with the same transactions remaining.
+# After the blocks which take the whole mempool no transaction is before us, and the block
+# before ours is not known: it depends on the transactions received by that time. The estimate
+# for these targets is the rate of a paying transaction in a block after an empty one with
+# min_fee on the floor. Such rate fits a block of this transaction after any block: min_fee
+# does not exceed it while the blocks are not above MAX_BLOCK_SIZE / 2.
 # The rate for a size fits any smaller transaction; default size is FEE_LINEAR_SIZE.
 # Returns ({ $target => $fee_per_kb }, $error), the fee is in satoshi per 1024 bytes
 sub estimate_fee {
@@ -1187,15 +1192,20 @@ sub estimate_fee {
         grep { ($_->is_standard || $_->is_tokens) && $_->fee > 0 } QBitcoin::Transaction->mempool_list();
     my $stake_size = stake_size($height);
     my $size = $stake_size + ($tx_size // FEE_LINEAR_SIZE);
+    my $empty_block = QBitcoin::Block->new(size => $stake_size, min_fee => MIN_FEE);
     my $blocks = max(@targets);
     my @fee; # by the number of blocks, from 0 for the next block
     for (my $prev_block = $best_block; ; $prev_block = take_block($prev_block, $stake_size, \@mempool)) {
+        if (@fee && !@mempool) {
+            # No transaction is before us; the rate which fits a block fits any target after it
+            push @fee, min(block_fee($empty_block, $size, \@mempool), $fee[-1]);
+            last;
+        }
         my $fee = block_fee($prev_block, $size, \@mempool);
         $fee = max($fee, block_fee($best_block, $size, \@mempool)) if !$economical && @fee;
         # The rate which fits a block fits any target after it
         push @fee, @fee ? min($fee, $fee[-1]) : $fee;
-        # Blocks without transactions are not generated, so nothing changes after the mempool is empty
-        last if @fee >= $blocks || !@mempool;
+        last if @fee >= $blocks;
     }
     return ({ map { $_ => $fee[min($_, scalar @fee) - 1] } @targets }, undef);
 }

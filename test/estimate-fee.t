@@ -85,7 +85,7 @@ send_block(0, "a0", undef, 50, send_tx(0, undef));
 # Confirmed coins for the transactions of the test; the output value grows with each
 # transaction made, skip the ones which are not enough for the fee of a large transaction
 make_tx(undef, 0) foreach 1 .. 30;
-my @coins = map { send_tx(0, undef) } 1 .. QUEUE_LEN + 40;
+my @coins = map { send_tx(0, undef) } 1 .. QUEUE_LEN + 90;
 send_block(1, "a1", "a0", 52, @coins);
 is(QBitcoin::Block->blockchain_height, 1, "Block with coins accepted");
 # The best block is a small one with min_fee on the floor
@@ -224,6 +224,85 @@ foreach my $economical (0, 1) {
     }
     is(check_target("$mode estimate after the transactions before us", AHEAD_LEN + 1, $economical), AHEAD_LEN + 1,
         "$mode: confirmed after the transactions which pay more");
+}
+
+# The rate of a paying transaction of $tx_size in a block after an empty one with min_fee on the floor
+sub quiet_rate {
+    my ($tx_size) = @_;
+    my $empty_block = QBitcoin::Block->new(size => STAKE_SIZE, min_fee => MIN_FEE);
+    my $rate = min_fee($empty_block, STAKE_SIZE + $tx_size);
+    return $rate > MIN_FEE ? $rate : MIN_FEE;
+}
+
+# Generate blocks until the mempool is empty, $blocks at most
+sub generate_mempool {
+    my ($blocks) = @_;
+    generate_block() while QBitcoin::Transaction->mempool_list && $blocks-- > 0;
+    is(scalar(QBitcoin::Transaction->mempool_list), 0, "The mempool is empty");
+}
+
+my $quiet_rate = quiet_rate(LARGE_SIZE);
+cmp_ok($quiet_rate, '>', MIN_FEE, "Large transaction after an empty block needs more than the floor rate");
+is(quiet_rate(SMALL_SIZE), MIN_FEE, "Small transaction after an empty block is paid by the floor rate");
+
+# The queued transactions leave the mempool one per block. No transaction is before us after
+# the last of them, and the estimate is not above the rate which fits after an empty block
+{
+    my $mempool_size = QBitcoin::Transaction->mempool_list;
+    cmp_ok($mempool_size, '>', 1, "Transactions of the queue are in the mempool");
+    my @targets = 1 .. $mempool_size + 10;
+    foreach my $economical (0, 1) {
+        my $mode = $economical ? "economical" : "conservative";
+        my ($estimate) = estimate_fee(LARGE_SIZE, $economical, @targets);
+        is(scalar(grep { $estimate->{$_} > $estimate->{$_ - 1} } @targets[1 .. $#targets]), 0,
+            "$mode: the estimate does not grow with the target");
+        cmp_ok($estimate->{$mempool_size + 1}, '<=', $quiet_rate, "$mode: the estimate after the queue is not above the rate after an empty block");
+        cmp_ok($estimate->{$mempool_size + 1}, '>=', MIN_FEE, "$mode: the estimate after the queue is not below the floor rate");
+        is($estimate->{$targets[-1]}, $estimate->{$mempool_size + 1}, "$mode: the same for the next targets");
+    }
+    generate_mempool($mempool_size);
+}
+
+# Transactions which pay much fill the next block: more than the rate after an empty block is
+# needed to be in it, and this rate is the estimate for the blocks after them
+{
+    my $paying_fee = fee_by_rate(10 * $quiet_rate, LARGE_SIZE);
+    my $paying = 0;
+    while ((estimate(LARGE_SIZE))[0] <= $quiet_rate && $paying++ < 8) {
+        send_sized_tx(LARGE_SIZE, $paying_fee, shift @coins);
+    }
+    foreach my $economical (0, 1) {
+        my $mode = $economical ? "economical" : "conservative";
+        my ($estimate) = estimate_fee(LARGE_SIZE, $economical, 1, 2, 3, 1008);
+        cmp_ok($estimate->{1}, '>', $quiet_rate, "$mode: the block with $paying paying transactions needs more than the rate after an empty block");
+        is($estimate->{2}, $quiet_rate, "$mode: the rate after an empty block for the block after them");
+        is($estimate->{3}, $quiet_rate, "$mode: the same for the third block");
+        is($estimate->{1008}, $quiet_rate, "$mode: the same for a far target");
+        my ($small) = estimate_fee(SMALL_SIZE, $economical, 2);
+        is($small->{2}, MIN_FEE, "$mode: the floor rate for a small transaction after them");
+    }
+    my $tx = send_sized_tx(LARGE_SIZE, fee_by_rate($quiet_rate, LARGE_SIZE), shift @coins);
+    generate_mempool(2);
+    ok(defined(QBitcoin::Transaction->get($tx->hash)->block_height), "The transaction paid by the estimate for two blocks is confirmed in two blocks");
+}
+
+# The rate after an empty block is enough to pay min_fee after any block: check it after
+# the smallest one, of a single small transaction
+{
+    send_tx($small_fee, shift @coins);
+    generate_mempool(1);
+    is($best_block->size, STAKE_SIZE + SMALL_SIZE, "Block of a small transaction");
+    my ($estimate) = estimate_fee(LARGE_SIZE, 0, 1, 2, 1008);
+    cmp_ok($estimate->{1}, '<=', $quiet_rate, "Empty mempool: the estimate for the next block is not above the rate after an empty block");
+    cmp_ok($estimate->{1}, '>', MIN_FEE, "Empty mempool: the estimate for the next block is above the floor rate");
+    is($estimate->{2}, $estimate->{1}, "Empty mempool: the same estimate for the second block");
+    is($estimate->{1008}, $estimate->{1}, "Empty mempool: the same estimate for a far target");
+    my $fee = fee_by_rate($quiet_rate, LARGE_SIZE);
+    my $tx = send_sized_tx(LARGE_SIZE, $fee, shift @coins);
+    generate_mempool(1);
+    ok(defined(QBitcoin::Transaction->get($tx->hash)->block_height), "Empty mempool: the transaction paid by the rate after an empty block is confirmed");
+    cmp_ok($best_block->min_fee, '>', MIN_FEE, "Empty mempool: min_fee of its block is above the floor");
+    cmp_ok(int($fee * 1024 / LARGE_SIZE), '>=', $best_block->min_fee, "Empty mempool: it pays min_fee of its block");
 }
 
 done_testing();
