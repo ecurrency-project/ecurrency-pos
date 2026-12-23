@@ -284,8 +284,15 @@ sub process_request {
             return $self->http_ok($token_info);
         }
         elsif ($path[0] eq "fee-estimates") {
+            # /api/fee-estimates/<tx_size>: the estimate for a transaction of this size in bytes
+            (@path == 1 || (@path == 2 && $path[1] =~ /^[1-9][0-9]{0,8}\z/))
+                or return $self->http_response(404, "Unknown request");
+            my $tx_size = $path[1];
+            if (defined($tx_size) && $tx_size > MAX_TX_SIZE) {
+                return $self->http_response(400, "Transaction size too large: $tx_size > " . MAX_TX_SIZE);
+            }
             my @targets = (1 .. 25, 144, 504, 1008);
-            my ($fee_per_kb, $error) = estimate_fee(undef, 0, @targets);
+            my ($fee_per_kb, $error) = estimate_fee($tx_size, 0, @targets);
             return $self->http_response(503, $error) if $error;
             return $self->http_ok({ map { $_ => $fee_per_kb->{$_} / 1024 } @targets });
         }
