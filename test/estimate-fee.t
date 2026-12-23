@@ -19,7 +19,7 @@ use QBitcoin::MinFee qw(min_fee MIN_FEE FEE_LINEAR_SIZE);
 use QBitcoin::Block;
 use QBitcoin::Transaction;
 use QBitcoin::Mempool;
-use QBitcoin::Utils qw(estimate_fee);
+use QBitcoin::Utils qw(estimate_fee target_tx_size);
 
 # A queue of large transactions paying the floor rate and a few small ones paying more,
 # on top of a small block. A block with a large transaction needs much more than the floor
@@ -123,6 +123,32 @@ sub next_block_min_fee {
     my %queued = map { $_->hash => 1 } @queue;
     is(scalar(grep { $queued{$_->hash} } @paying), 0, "No queued transaction enters the next block as a paying one");
     cmp_ok(min_fee($best_block, STAKE_SIZE + LARGE_SIZE), '>', $queue_rate, "Block with a large transaction needs more than the queue pays");
+}
+
+# Without the transaction size the estimate is for the size which depends on the target:
+# for a large transaction in the next block and for smaller ones in the blocks after it.
+# The queue holds the mempool for many blocks, and the best block is small, so the rate
+# depends on the size much
+{
+    my @targets = (1 .. 6, 25, 1008);
+    my @tx_size = (FEE_LINEAR_SIZE, 8192, 2048, 512);
+    is_deeply([ map { target_tx_size($_) } @targets ], [ @tx_size, (512) x 4 ], "Transaction size by the target");
+    foreach my $economical (0, 1) {
+        my $mode = $economical ? "economical" : "conservative";
+        my ($estimate) = estimate_fee(undef, $economical, @targets);
+        my %by_size = map { $_ => (estimate_fee(target_tx_size($_), $economical, $_))[0]->{$_} } @targets;
+        is_deeply($estimate, \%by_size, "$mode: the estimate without the size is the estimate for the size of the target");
+        is(scalar(grep { $estimate->{$targets[$_]} > $estimate->{$targets[$_ - 1]} } 1 .. $#targets), 0,
+            "$mode: the estimate without the size does not grow with the target");
+        cmp_ok($estimate->{1}, '>', $estimate->{2}, "$mode: the next block is estimated for a larger transaction than the second one");
+        cmp_ok($estimate->{2}, '>', $estimate->{4}, "$mode: the second block is estimated for a larger transaction than the fourth one");
+        is($estimate->{6}, $estimate->{4}, "$mode: the same transaction size for the targets from the fourth one");
+        is($estimate->{1008}, MIN_FEE, "$mode: the floor rate for a small transaction after the queue");
+        my ($sized) = estimate_fee(FEE_LINEAR_SIZE, $economical, @targets);
+        is($sized->{1}, $estimate->{1}, "$mode: the estimate for the next block is for the largest of these sizes");
+        cmp_ok($sized->{4}, '>', $estimate->{4}, "$mode: the estimate with the size does not depend on the target this way");
+        note("$mode estimate without the size: " . join(", ", map { "$_: $estimate->{$_}" } @targets));
+    }
 }
 
 # Pay for a transaction of $tx_size by the estimate for $estimate_size and check that

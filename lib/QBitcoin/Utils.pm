@@ -24,6 +24,7 @@ our @EXPORT_OK = qw(
     get_tokens_info
     create_txo
     estimate_fee
+    target_tx_size
     check_tx_tokens_balance
 );
 
@@ -1174,7 +1175,8 @@ sub check_tx_tokens_balance {
 # for these targets is the rate of a paying transaction in a block after an empty one with
 # min_fee on the floor. Such rate fits a block of this transaction after any block: min_fee
 # does not exceed it while the blocks are not above MAX_BLOCK_SIZE / 2.
-# The rate for a size fits any smaller transaction; default size is FEE_LINEAR_SIZE.
+# The rate for a size fits any smaller transaction. Without the size the estimate is for
+# the size which depends on the target, see target_tx_size().
 # Returns ({ $target => $fee_per_kb }, $error), the fee is in satoshi per 1024 bytes
 sub estimate_fee {
     my ($tx_size, $economical, @targets) = @_;
@@ -1191,23 +1193,50 @@ sub estimate_fee {
         sort { $b->fee * $a->size <=> $a->fee * $b->size || ($a->received_time // 0) <=> ($b->received_time // 0) }
         grep { ($_->is_standard || $_->is_tokens) && $_->fee > 0 } QBitcoin::Transaction->mempool_list();
     my $stake_size = stake_size($height);
-    my $size = $stake_size + ($tx_size // FEE_LINEAR_SIZE);
+    my %targets; # by the transaction size
+    push @{$targets{$tx_size // target_tx_size($_)}}, $_ foreach @targets;
+    my %fee;
+    foreach my $size (keys %targets) {
+        my $fee = fee_by_blocks($best_block, $stake_size, $size, $economical, max(@{$targets{$size}}), [ @mempool ]);
+        $fee{$_} = $fee->[min($_, scalar @$fee) - 1] foreach @{$targets{$size}};
+    }
+    return (\%fee, undef);
+}
+
+# The transaction size for the estimate without the size, by the target: the estimate for the
+# next block is for a large transaction and fits almost any one, the estimates for the next
+# targets are for smaller ones. So the estimates show the range of the rates which make sense
+# now even if the mempool is taken by the next block; a transaction larger than the size for
+# its target may be below min_fee of its block and wait for the slot for such transaction.
+use constant TARGET_TX_SIZE => (FEE_LINEAR_SIZE, FEE_LINEAR_SIZE >> 2, FEE_LINEAR_SIZE >> 4, FEE_LINEAR_SIZE >> 6);
+
+sub target_tx_size {
+    my ($target) = @_;
+    my @tx_size = TARGET_TX_SIZE;
+    return $tx_size[min($target, scalar @tx_size) - 1];
+}
+
+# The fee rates for a transaction of $tx_size by the number of blocks, from 0 for the next
+# block, for $blocks at most, see estimate_fee(). @$mempool is as for block_fee(),
+# the transactions of the blocks are removed from it
+sub fee_by_blocks {
+    my ($best_block, $stake_size, $tx_size, $economical, $blocks, $mempool) = @_;
+    my $size = $stake_size + $tx_size;
     my $empty_block = QBitcoin::Block->new(size => $stake_size, min_fee => MIN_FEE);
-    my $blocks = max(@targets);
-    my @fee; # by the number of blocks, from 0 for the next block
-    for (my $prev_block = $best_block; ; $prev_block = take_block($prev_block, $stake_size, \@mempool)) {
-        if (@fee && !@mempool) {
+    my @fee;
+    for (my $prev_block = $best_block; ; $prev_block = take_block($prev_block, $stake_size, $mempool)) {
+        if (@fee && !@$mempool) {
             # No transaction is before us; the rate which fits a block fits any target after it
-            push @fee, min(block_fee($empty_block, $size, \@mempool), $fee[-1]);
+            push @fee, min(block_fee($empty_block, $size, $mempool), $fee[-1]);
             last;
         }
-        my $fee = block_fee($prev_block, $size, \@mempool);
-        $fee = max($fee, block_fee($best_block, $size, \@mempool)) if !$economical && @fee;
+        my $fee = block_fee($prev_block, $size, $mempool);
+        $fee = max($fee, block_fee($best_block, $size, $mempool)) if !$economical && @fee;
         # The rate which fits a block fits any target after it
         push @fee, @fee ? min($fee, $fee[-1]) : $fee;
         last if @fee >= $blocks;
     }
-    return ({ map { $_ => $fee[min($_, scalar @fee) - 1] } @targets }, undef);
+    return \@fee;
 }
 
 # The lowest fee rate with which a transaction is included as a paying one in the block

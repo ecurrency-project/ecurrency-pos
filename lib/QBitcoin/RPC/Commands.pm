@@ -32,8 +32,7 @@ use QBitcoin::Generate::Control;
 use QBitcoin::Protocol;
 use QBitcoin::Peer;
 use QBitcoin::ConnectionList;
-use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fee check_tx_tokens_balance);
-use QBitcoin::MinFee qw(FEE_LINEAR_SIZE);
+use QBitcoin::Utils qw(TRUE FALSE get_address_txs get_address_utxo address_received address_balance tokens_balance tokens_received get_tokens_info create_txo estimate_fee target_tx_size check_tx_tokens_balance);
 use Bitcoin::Serialized;
 use Bitcoin::Block;
 
@@ -2423,7 +2422,9 @@ Arguments:
                     likely to be sufficient for the desired target. Must be one of:
                     "ECONOMICAL"
                     "CONSERVATIVE"
-3. tx_size          (numeric, optional, default=${\FEE_LINEAR_SIZE}) The transaction size in bytes.
+3. tx_size          (numeric, optional) The transaction size in bytes. The fee rate grows with
+                    the size. The default depends on the target: ${\target_tx_size(1)} for the next block,
+                    ${\target_tx_size(2)} for 2 blocks, ${\target_tx_size(3)} for 3 blocks, ${\target_tx_size(4)} for more.
 
 Result:
 {                   (json object)
