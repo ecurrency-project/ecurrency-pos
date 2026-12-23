@@ -72,6 +72,11 @@ sub check_sig_hash {
         }
         return 1;
     }
+    # The algorithm is named by the signature, so it is chosen by the one who spends, and the key must be
+    # a key of this algorithm. A crypto library may take a key of another one for something else:
+    # the x-only schnorr public key has the length of an ECDSA private key and is imported as such
+    $crypto_module->is_valid_pubkey($pubkey)
+        or return 0;
     return eval { $crypto_module->verify_signature($hash, substr($signature, 1), $pubkey) };
 }
 

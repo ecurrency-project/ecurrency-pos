@@ -63,6 +63,9 @@ sub verify_signature {
     my $class = shift;
     my ($data, $signature, $pubkey) = @_;
 
+    # import_key_raw() takes a raw key of 32 bytes for a private one, which a 31-byte string with the prefix would be
+    $class->is_valid_pubkey($pubkey)
+        or return 0;
     my $pub = $class->CRYPT_ECC_MODULE->new;
     $pub->import_key_raw("\x02" . $pubkey, $class->CURVE);
     return $pub->verify_message($data, $signature);

@@ -6,6 +6,7 @@ use FindBin '$Bin';
 use lib "$Bin/../lib";
 
 use Test::More;
+use Test::MockModule;
 
 use QBitcoin::Config;
 use QBitcoin::Const;
@@ -127,6 +128,54 @@ foreach my $i (1..10) {
     my $sig = $kp->signature(hash256("test message $i"));
     my $full_sig = pack("C", CRYPT_ALGO_SCHNORR) . $sig;
     ok(check_sig("test message $i", $full_sig, $pub), "keypair $i: sign/verify works");
+}
+
+# Test 17: ECDSA signature is not accepted for a schnorr key.
+# The x-only public key has the length of a private key, and the ECC library takes a raw key of this
+# length for a private one: the signature would be checked against the public key of such a "private key",
+# so anyone who has seen the public key of the owner could sign for them
+my $forger = QBitcoin::MyAddress->new(
+    private_key => wallet_import_format($myaddr->pubkey), # public key of the owner as an ECDSA private key
+    algo        => CRYPT_ALGO_ECDSA,
+);
+my $forged_sig = signature($sign_data, $forger, CRYPT_ALGO_ECDSA, SIGHASH_ALL);
+ok(!check_sig($sign_data, substr($forged_sig, 1), $myaddr->pubkey), "ecdsa signature by the schnorr pubkey as a private key is rejected");
+ok(!eval { QBitcoin::Crypto::ECDSA::secp256k1->verify_signature(hash256($sign_data), substr($forged_sig, 2), $myaddr->pubkey) },
+    "schnorr pubkey is not a key for ecdsa verification");
+ok(!script_eval([ $forged_sig, $myaddr->pubkey ], $redeem_script, $tx, 0), "forged ecdsa signature fails checksig for the schnorr key");
+my $multisig = OP_1 . op_pushdata($myaddr->pubkey) . OP_1 . OP_CHECKMULTISIG;
+ok(script_eval([ $sig_full ], $multisig, $tx, 0), "schnorr checkmultisig");
+ok(!script_eval([ $forged_sig ], $multisig, $tx, 0), "forged ecdsa signature fails checkmultisig for the schnorr key");
+my $sigadd = op_pushdata("\x00") . op_pushdata($myaddr->pubkey) . OP_CHECKSIGADD;
+ok(script_eval([ $sig_full ], $sigadd, $tx, 0), "schnorr checksigadd");
+ok(!script_eval([ $forged_sig ], $sigadd, $tx, 0), "forged ecdsa signature fails checksigadd for the schnorr key");
+
+# Test 18: The same with a 31-byte string as a schnorr key: with the prefix of the even y it has the length
+# of a private key. It is not a key of any algorithm, but it is not a schnorr key either
+my $short_key = substr($myaddr->pubkey, 1);
+my $short_sig = pk_import("\x02" . $short_key, CRYPT_ALGO_SCHNORR)->signature(hash256($sign_data));
+ok(!check_sig($sign_data, pack("C", CRYPT_ALGO_SCHNORR) . $short_sig, $short_key), "schnorr signature by a 31-byte key with the prefix as a private key is rejected");
+ok(!eval { QBitcoin::Crypto::Schnorr::secp256k1->verify_signature(hash256($sign_data), $short_sig, $short_key) },
+    "31-byte string is not a key for schnorr verification");
+
+# Test 19: The signature names its algorithm (it is chosen by the one who spends), and the key must be
+# a key of this algorithm, whatever the crypto library would make of a key of another one
+{
+    my %pubkey = map { $_ => generate_keypair($_)->pubkey_by_privkey } keys %{&CRYPT_ALGO_NAMES};
+    my @mock = map { Test::MockModule->new(QBitcoin::Crypto::_crypto_module($_)) } keys %pubkey;
+    $_->mock(verify_signature => sub { 1 }) foreach @mock;
+    foreach my $sig_algo (sort { $a <=> $b } keys %pubkey) {
+        foreach my $key_algo (sort { $a <=> $b } keys %pubkey) {
+            my $accepted = check_sig($sign_data, pack("C", $sig_algo) . "signature", $pubkey{$key_algo});
+            my $name = CRYPT_ALGO_NAMES->{$key_algo} . " key for " . CRYPT_ALGO_NAMES->{$sig_algo} . " signature";
+            if ($sig_algo == $key_algo) {
+                ok($accepted, "$name goes to the verification");
+            }
+            else {
+                ok(!$accepted, "$name is rejected");
+            }
+        }
+    }
 }
 
 done_testing();
