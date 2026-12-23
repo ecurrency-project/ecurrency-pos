@@ -79,10 +79,11 @@ my $out = QBitcoin::TXO->new_txo({
 });
 
 sub tx {
+    my ($tx_up, $tx_out) = @_ ? @_ : ($up, $out);
     my $tx = QBitcoin::Transaction->new({
         in            => [],
-        out           => [ $out ],
-        up            => $up,
+        out           => [ $tx_out ],
+        up            => $tx_up,
         fee           => 0,
         tx_type       => TX_TYPE_COINBASE,
         upgrade_level => 0,
@@ -177,7 +178,8 @@ QBitcoin::Coinbase->create(
 );
 
 sub from_peer {
-    my $peer_tx = QBitcoin::Transaction->deserialize(Bitcoin::Serialized->new(tx()->serialize));
+    my $peer_tx = QBitcoin::Transaction->deserialize(Bitcoin::Serialized->new(tx(@_)->serialize))
+        or return -1; # the connection with the peer is aborted for such data
     $peer_tx->load_txo;
     return $peer_tx->receive;
 }
@@ -195,5 +197,67 @@ is(from_peer(), 0, "Stored upgrade from a peer");
 my @stored = QBitcoin::Coinbase->fetch(btc_tx_hash => $btc_tx->hash);
 is(scalar(@stored), 1, "One record of the upgrade");
 is($stored[0]->{btc_block_height} . ":" . $stored[0]->{btc_tx_num}, $btc_block[1]->height . ":" . $btc_tx_num, "Position of the record is not changed");
+
+# A btc output has the only number as well. The number comes from a peer as a 64-bit varint, and perl
+# takes an array index from 2^63 on for a negative one, counted from the end: 2^64-1 would be the last
+# output once more, under another key of the storage, and the same btc output would be upgraded twice.
+# With such a number the next output (OP_RETURN with the recipient) is not looked at, the recipient is
+# taken from the first input, so the btc transaction here is spent from P2PKH
+my $btc_pubkey = "\x02" . "\x11" x 32;
+my $btc_in_script = pack("C", 71) . "\x30" x 71 . pack("C", length($btc_pubkey)) . $btc_pubkey; # signature, pubkey
+my @p2pkh_value = (150000, 250000);
+my $p2pkh_tx_data = pack("VC", 1, 1); # version, txin_count
+$p2pkh_tx_data .= "\x00" x 36 . pack("C", length($btc_in_script)) . $btc_in_script . "\x00" x 4; # prev output, script (var_str), sequence
+$p2pkh_tx_data .= pack("C", scalar @p2pkh_value); # txout_count
+$p2pkh_tx_data .= pack("Q<", $_) . pack("C", length($upgrade_script)) . $upgrade_script foreach @p2pkh_value;
+$p2pkh_tx_data .= pack("V", 0); # lock_time
+my $p2pkh_tx = Bitcoin::Transaction->deserialize(Bitcoin::Serialized->new($p2pkh_tx_data));
+my $p2pkh_block = Bitcoin::Block->new(
+    version      => 1,
+    height       => COINBASE_CONFIRM_BLOCKS + 1,
+    prev_hash    => $btc_block[COINBASE_CONFIRM_BLOCKS]->hash,
+    transactions => [ $p2pkh_tx ],
+    time         => $time - COINBASE_CONFIRM_TIME,
+    bits         => 1234,
+    chainwork    => 11112222,
+    nonce        => 0,
+    scanned      => 1,
+);
+$p2pkh_block->merkle_root = $p2pkh_block->calculate_merkle_root;
+$p2pkh_block->hash = $p2pkh_block->calculate_hash;
+$p2pkh_block->create;
+
+# The upgrade of the btc output $out_num of the transaction, stated by a peer with the number $stated_num
+sub p2pkh_from_peer {
+    my ($out_num, $stated_num) = @_;
+    my $scripthash = QBitcoin::Coinbase->get_scripthash($p2pkh_tx, $out_num);
+    my $p2pkh_up = QBitcoin::Coinbase->new({
+        btc_block_height => $p2pkh_block->height,
+        btc_block_hash   => $p2pkh_block->hash,
+        btc_tx_num       => 0,
+        btc_out_num      => $stated_num,
+        btc_tx_hash      => $p2pkh_tx->hash,
+        btc_tx_data      => $p2pkh_tx->data,
+        merkle_path      => $p2pkh_block->merkle_path(0),
+        value_btc        => $p2pkh_value[$out_num],
+        value            => $p2pkh_value[$out_num],
+        upgrade_level    => 0,
+        scripthash       => $scripthash,
+    });
+    my $p2pkh_out = QBitcoin::TXO->new_txo({
+        value      => int($p2pkh_value[$out_num] * (1 - UPGRADE_FEE)),
+        scripthash => $scripthash,
+        data       => "",
+    });
+    return from_peer($p2pkh_up, $p2pkh_out);
+}
+
+is(p2pkh_from_peer(0, 0), 0, "Upgrade of the first btc output from a peer");
+is(p2pkh_from_peer(1, 1), 0, "Upgrade of the last btc output from a peer");
+is(p2pkh_from_peer(0, MAX_UINT64 - 1), -1, "First of two btc outputs stated as the output 2^64-2");
+is(p2pkh_from_peer(1, MAX_UINT64), -1, "Last btc output stated as the output 2^64-1");
+is(p2pkh_from_peer(0, scalar @p2pkh_value), -1, "Count of the btc outputs as the number of an output");
+@stored = QBitcoin::Coinbase->fetch(btc_tx_hash => $p2pkh_tx->hash);
+is(scalar(@stored), scalar(@p2pkh_value), "One record for each btc output");
 
 done_testing();

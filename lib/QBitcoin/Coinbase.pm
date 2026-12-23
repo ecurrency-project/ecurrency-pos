@@ -369,11 +369,14 @@ sub deserialize {
         Warningf("Incorrect btc upgrade transaction data");
         return undef;
     }
-    my $out = $transaction->out->[$btc_out_num];
-    if (!$out) {
+    # The number must be below the count of the outputs. Perl takes an array index from 2^63 on
+    # for a negative one, counted from the end: it would be one more number of the same btc output,
+    # and so another upgrade of this output for the storage and for the mempool
+    if ($btc_out_num >= @{$transaction->out}) {
         Warningf("Incorrect btc upgrade transaction data %s, no output %u", $transaction->hash_str, $btc_out_num);
         return undef;
     }
+    my $out = $transaction->out->[$btc_out_num];
     my $scripthash = $class->get_scripthash($transaction, $btc_out_num);
     if (!$scripthash) {
         if (skip_scripts()) {
