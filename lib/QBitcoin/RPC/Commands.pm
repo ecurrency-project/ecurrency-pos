@@ -2452,7 +2452,7 @@ sub cmd_estimatesmartfee {
     if ($error) {
         return $self->response_error($error, ERR_INTERNAL_ERROR);
     }
-    return $self->response_ok({ feerate => Math::BigFloat->new($fee_per_kb->{$target}) * 1024 / DENOMINATOR });
+    return $self->response_ok({ feerate => Math::BigFloat->new($fee_per_kb->{$target}) / DENOMINATOR });
 }
 
 $PARAMS{stakeaddress} = "address";
