@@ -107,7 +107,8 @@ sub cmd_checksigadd($) {
 
 sub check_tx_signature {
     my ($pubkey, $signature, $tx, $input_num) = @_;
-    my $sighash_type = unpack('C', $signature);
+    # An empty signature has no sighash type and fits no key: OP_CHECKMULTISIG gives its signatures as they are
+    my $sighash_type = unpack('C', $signature) // return 0;
     my $sign_hash = $tx->sign_hash($input_num, $sighash_type)
         or return 0;
     return check_sig_hash($sign_hash, substr($signature, 1), $pubkey);

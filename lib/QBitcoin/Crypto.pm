@@ -57,10 +57,11 @@ sub check_sig {
 # Check the signature of already hashed data (hash256), so the caller can cache the hash
 sub check_sig_hash {
     my ($hash, $signature, $pubkey) = @_;
+    # A signature of the sighash byte alone names no algorithm, it is checked as one of an unknown algorithm
     my $sig_alg = unpack("C", $signature);
-    my $crypto_module = _crypto_module($sig_alg);
+    my $crypto_module = defined($sig_alg) ? _crypto_module($sig_alg) : undef;
     if (!$crypto_module) {
-        Debugf("Unsupported signature type %u", $sig_alg);
+        Debugf("Unsupported signature type %s", $sig_alg // "(none)");
         # Assume invalid pubkey is unsupported algorithm and return true for possible future compatibility,
         # adding new algorithms with soft-fork.
         # This is safe because the pubkey hash is checked, and allowing pubkey with unsupported algorithm

@@ -36,20 +36,21 @@ sub _get_curve_params {
 sub _parse_der_signature {
     my ($sig) = @_;
 
-    my @bytes = unpack('C*', $sig);
-
     # DER: 0x30 <total_len> 0x02 <r_len> <r> 0x02 <s_len> <s>
-    return unless $bytes[0] == 0x30;
-    return unless $bytes[2] == 0x02;
-
-    my $r_len = $bytes[3];
-    my $r_bytes = substr($sig, 4, $r_len);
+    # A signature may be cut at any byte: nothing is read past its end, and a number without bytes is not a number
+    length($sig) >= 4 or return;
+    my ($seq_tag, $r_tag, $r_len) = unpack('C x C2', $sig);
+    return unless $seq_tag == 0x30;
+    return unless $r_tag == 0x02;
 
     my $s_offset = 4 + $r_len;
-    return unless (unpack('C', substr($sig, $s_offset, 1))) == 0x02;
+    length($sig) > $s_offset + 2 or return;
+    my $r_bytes = substr($sig, 4, $r_len);
+    my ($s_tag, $s_len) = unpack('C2', substr($sig, $s_offset, 2));
+    return unless $s_tag == 0x02;
 
-    my $s_len = unpack('C', substr($sig, $s_offset + 1, 1));
     my $s_bytes = substr($sig, $s_offset + 2, $s_len);
+    return unless length($r_bytes) && length($s_bytes);
 
     my $r = Math::BigInt->from_hex('0x' . unpack('H*', $r_bytes));
     my $s = Math::BigInt->from_hex('0x' . unpack('H*', $s_bytes));
