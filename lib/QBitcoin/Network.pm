@@ -357,7 +357,10 @@ sub main_loop {
             Errf("select error: %s", $!);
             last;
         }
-        my $time = time();
+        # The same clock as the one select() was limited by: the second of time() changes up to
+        # a kernel tick later, and a pass just after the wake up would see the timeout as not
+        # over yet, so the loop would spin without sleeping until time() catches up
+        my $time = int(Time::HiRes::time());
         # Reap the exited children whose exit is not reported by a socket
         QBitcoin::Fork->reap();
         # Responses of the request handlers, before any new request is given to them.
