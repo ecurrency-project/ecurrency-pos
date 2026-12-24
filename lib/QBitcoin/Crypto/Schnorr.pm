@@ -6,6 +6,7 @@ use Crypt::PK::ECC::Schnorr;
 use Math::GMPz qw(:mpz);
 
 use constant CRYPT_ECC_MODULE => 'Crypt::PK::ECC::Schnorr';
+use constant SIGNATURE_LENGTH => 64;
 
 use parent 'QBitcoin::Crypto::ECC';
 
@@ -65,6 +66,10 @@ sub verify_signature {
 
     # import_key_raw() takes a raw key of 32 bytes for a private one, which a 31-byte string with the prefix would be
     $class->is_valid_pubkey($pubkey)
+        or return 0;
+    # BIP-340: the signature is r and s of 32 bytes each. Crypt::PK::ECC::Schnorr does not check the length:
+    # it takes the first 64 bytes of a longer signature and reads the memory after the end of a shorter one
+    length($signature) == SIGNATURE_LENGTH
         or return 0;
     my $pub = $class->CRYPT_ECC_MODULE->new;
     $pub->import_key_raw("\x02" . $pubkey, $class->CURVE);

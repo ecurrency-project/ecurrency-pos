@@ -178,6 +178,33 @@ ok(!eval { QBitcoin::Crypto::Schnorr::secp256k1->verify_signature(hash256($sign_
     }
 }
 
+# Test 20: The signature is r and s of 32 bytes each, no less and no more. The schnorr library reads 64 bytes
+# whatever the length is: the missing bytes of a shorter signature were the memory after it (first the zero
+# byte which ends the string, so a signature with zero last byte was valid without it, then anything),
+# and a longer signature was valid by its first 64 bytes
+{
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    my $algo = pack("C", CRYPT_ALGO_SCHNORR);
+    my ($data_zero, $sig_zero);
+    foreach my $n (1 .. 10000) {
+        my $data = "signed data $n";
+        my $sig = $pk->signature(hash256($data));
+        ($data_zero, $sig_zero) = ($data, $sig), last if substr($sig, -1) eq "\x00";
+    }
+    SKIP: {
+        skip "no schnorr signature with zero last byte found", 2 unless $sig_zero;
+        ok(check_sig($data_zero, $algo . $sig_zero, $pubkey), "schnorr signature with zero last byte is valid");
+        ok(!check_sig($data_zero, $algo . substr($sig_zero, 0, -1), $pubkey), "the same signature without its last byte is not valid");
+    }
+    my @valid = grep { check_sig($sign_data, $algo . substr($raw_sig, 0, $_), $pubkey) } 0 .. length($raw_sig) - 1;
+    is("@valid", "", "schnorr signature cut to any length is not valid");
+    ok(!check_sig($sign_data, $algo_sig . "\x00", $pubkey), "schnorr signature with a byte added is not valid");
+    ok(!check_sig($sign_data, $algo_sig . ("\x55" x 64), $pubkey), "schnorr signature with 64 bytes added is not valid");
+    ok(!script_eval([ $sig_full . "\x00", $myaddr->pubkey ], $redeem_script, $tx, 0), "schnorr signature with a byte added fails checksig");
+    is("@warnings", "", "no warnings for schnorr signatures of other lengths");
+}
+
 done_testing();
 
 package TestTx;
