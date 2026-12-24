@@ -4,6 +4,7 @@ use strict;
 use feature 'state';
 
 use List::Util qw(sum0);
+use Time::HiRes;
 use QBitcoin::Const;
 use QBitcoin::Log;
 use QBitcoin::Config;
@@ -428,7 +429,9 @@ sub generate {
         Warningf("Genesis time " . GENESIS_TIME . " is in future");
         return;
     }
-    if ($timeslot > time) {
+    # The clock the main loop has chosen the slot by, see there. Compared as an integer:
+    # a comparison with a float would leave its float value in $timeslot, the block time
+    if ($timeslot > int(Time::HiRes::time())) {
         Warningf("Clock jump detected, skip generating block for timeslot %u", $timeslot);
         return;
     }

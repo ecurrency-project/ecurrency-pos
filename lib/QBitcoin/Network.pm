@@ -257,7 +257,10 @@ sub main_loop {
         if (mempool_synced() && blockchain_synced()) {
             QBitcoin::Produce->produce() if $config->{produce};
             if (QBitcoin::Generate::Control->generate_enabled && QBitcoin::Wallet->signing_available) {
-                my $time = time();
+                # The clock the wake up at the slot start is timed by: the second of time() changes
+                # up to a kernel tick later, and a pass in between would take the slot for the
+                # previous one and sleep through the new one with no block made in it
+                my $time = Time::HiRes::time();
                 my $timeslot = timeslot($time);
                 my $generated_time = QBitcoin::Generate->generated_time;
                 my $blockchain_time = QBitcoin::Block->blockchain_time // 0;
