@@ -19,7 +19,7 @@ RUN apk add --no-cache \
 RUN apk add --no-cache \
     perl-dev make clang build-base gmp-dev \
     openssl-dev curl wget git pnpm \
-    cmake samurai linux-headers
+    cmake samurai linux-headers perl-app-cpanminus
 
 # Build and install liboqs from source (no apk package available)
 # Only Falcon-512 and SLH-DSA-SHA2-128s are used; the other algorithms are the ones the Crypt::Liboqs::Sign tests require
@@ -36,7 +36,8 @@ RUN git clone --depth=1 --branch 0.17.0 https://github.com/open-quantum-safe/lib
     && ninja -C /tmp/liboqs/build install/strip \
     && rm -rf /tmp/liboqs
 
-RUN cpan -i Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign
+# cpanm, not cpan: cpan keeps the whole CPAN index in memory (about 500M) and gets killed on a small podman machine
+RUN cpanm Encode::Base58::GMP Math::GMPz Crypt::PK::ECC::Schnorr Crypt::Liboqs::Sign
 
 # Run tests
 RUN apk add --no-cache perl-test-mockmodule
