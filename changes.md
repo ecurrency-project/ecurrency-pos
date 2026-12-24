@@ -1,5 +1,19 @@
 # Changes
 
+## 0.6.3 (2026-12-24)
+
+- Estimate fee for the targets after the blocks which take the whole mempool is the rate of a paying transaction after an empty block: it does not depend on the unknown previous block
+- Optional transaction size in the rest request /api/fee-estimates/<tx_size>
+- Estimate fee without the transaction size is for the size by the target: 32K for the next block, 8K, 2K and 512 bytes for the next ones
+- Install perl modules by cpanm in the docker builder, cpan takes about 500M of memory
+- Reject a signature for a public key of another algorithm
+- A schnorr signature is exactly 64 bytes: the library took the first 64 bytes of a longer one and read the memory after the end of a shorter one
+- Check a signature of any length without perl warnings: an empty one in checkmultisig, the sighash byte alone, a cut ecdsa signature
+- Reject an upgrade with a btc output number not below the count of the btc outputs
+- Number of the btc output of an upgrade is 32-bit in the storage and in the mempool key: a btc transaction may have more than 65535 outputs, and mariadb refused such a record
+- The time of a main loop pass is taken from the clock select() is limited by: time() is up to a kernel tick behind, and the loop was spinning until it caught up
+- Choose the timeslot for generation by the precise clock: after a wake up at the slot start time() could show the previous slot, and no block was made in the new one
+
 ## 0.6.2 (2026-12-23)
 
 - Install Cpanel::JSON::XS by "make installdeps", it is the module we use, not JSON::XS
