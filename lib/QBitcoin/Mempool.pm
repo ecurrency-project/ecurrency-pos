@@ -95,7 +95,8 @@ sub choose_for_block {
             # pack() the number parts of %spent keys: string concatenation of an
             # lvalue-accessor return would set the string flag on the object's own
             # field and JSON encoders would then render it as a string
-            my $key = $coinbase->btc_tx_hash . pack("S", $coinbase->btc_out_num);
+            # The number of a btc output does not fit 16 bits: 65536 must not make the key of the output 0
+            my $key = $coinbase->btc_tx_hash . pack("V", $coinbase->btc_out_num);
             next if exists $spent{$key}; # spent in previous mempool transaction
             $spent{$key} = 1;
         }

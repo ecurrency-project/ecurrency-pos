@@ -127,7 +127,7 @@ CREATE        INDEX `scanned`    ON `btc_block` (scanned, height);
 CREATE TABLE `coinbase` (
   btc_block_height int unsigned DEFAULT NULL,
   btc_tx_num smallint unsigned DEFAULT NULL,
-  btc_out_num smallint unsigned NOT NULL,
+  btc_out_num int unsigned NOT NULL, -- a btc block has room for a transaction with more than 65535 outputs
   btc_tx_hash binary(32) NOT NULL,
   merkle_path blob(512) NOT NULL, -- 16-level btree with 32-byte (256-bit) hashes
   btc_tx_data longblob NOT NULL, -- or 'blob' for sqlite

@@ -14,6 +14,7 @@ use QBitcoin::Crypto qw(hash160);
 use QBitcoin::Coinbase;
 use QBitcoin::TXO;
 use QBitcoin::Transaction;
+use QBitcoin::Mempool;
 use QBitcoin::Block;
 use QBitcoin::Script::OpCodes qw(:OPCODES);
 use Bitcoin::Block;
@@ -227,29 +228,37 @@ $p2pkh_block->merkle_root = $p2pkh_block->calculate_merkle_root;
 $p2pkh_block->hash = $p2pkh_block->calculate_hash;
 $p2pkh_block->create;
 
-# The upgrade of the btc output $out_num of the transaction, stated by a peer with the number $stated_num
-sub p2pkh_from_peer {
-    my ($out_num, $stated_num) = @_;
-    my $scripthash = QBitcoin::Coinbase->get_scripthash($p2pkh_tx, $out_num);
-    my $p2pkh_up = QBitcoin::Coinbase->new({
-        btc_block_height => $p2pkh_block->height,
-        btc_block_hash   => $p2pkh_block->hash,
+# The upgrade of the btc output $out_num of the only transaction of the btc block, stated by a peer
+# with the number $stated_num
+sub upgrade_from_peer {
+    my ($block, $out_num, $stated_num) = @_;
+    my $block_tx = $block->transactions->[0];
+    my $out_value = $block_tx->out->[$out_num]->{value};
+    my $scripthash = QBitcoin::Coinbase->get_scripthash($block_tx, $out_num);
+    my $peer_up = QBitcoin::Coinbase->new({
+        btc_block_height => $block->height,
+        btc_block_hash   => $block->hash,
         btc_tx_num       => 0,
         btc_out_num      => $stated_num,
-        btc_tx_hash      => $p2pkh_tx->hash,
-        btc_tx_data      => $p2pkh_tx->data,
-        merkle_path      => $p2pkh_block->merkle_path(0),
-        value_btc        => $p2pkh_value[$out_num],
-        value            => $p2pkh_value[$out_num],
+        btc_tx_hash      => $block_tx->hash,
+        btc_tx_data      => $block_tx->data,
+        merkle_path      => $block->merkle_path(0),
+        value_btc        => $out_value,
+        value            => $out_value,
         upgrade_level    => 0,
         scripthash       => $scripthash,
     });
-    my $p2pkh_out = QBitcoin::TXO->new_txo({
-        value      => int($p2pkh_value[$out_num] * (1 - UPGRADE_FEE)),
+    my $peer_out = QBitcoin::TXO->new_txo({
+        value      => int($out_value * (1 - UPGRADE_FEE)),
         scripthash => $scripthash,
         data       => "",
     });
-    return from_peer($p2pkh_up, $p2pkh_out);
+    return from_peer($peer_up, $peer_out);
+}
+
+sub p2pkh_from_peer {
+    my ($out_num, $stated_num) = @_;
+    return upgrade_from_peer($p2pkh_block, $out_num, $stated_num);
 }
 
 is(p2pkh_from_peer(0, 0), 0, "Upgrade of the first btc output from a peer");
@@ -259,5 +268,41 @@ is(p2pkh_from_peer(1, MAX_UINT64), -1, "Last btc output stated as the output 2^6
 is(p2pkh_from_peer(0, scalar @p2pkh_value), -1, "Count of the btc outputs as the number of an output");
 @stored = QBitcoin::Coinbase->fetch(btc_tx_hash => $p2pkh_tx->hash);
 is(scalar(@stored), scalar(@p2pkh_value), "One record for each btc output");
+
+# The number of a btc output does not fit 16 bits: a btc block has room for a transaction with about
+# 111 thousand outputs of 9 bytes. The outputs 0 and 65536 of one btc transaction are two upgrades,
+# for the storage as well as for the choice of the transactions for a block
+my $far_out_num = 65536;
+my @far_value = (350000, 450000);
+my $far_tx_data = pack("VC", 1, 1); # version, txin_count
+$far_tx_data .= "\x00" x 36 . pack("C", length($btc_in_script)) . $btc_in_script . "\x00" x 4; # prev output, script (var_str), sequence
+$far_tx_data .= pack("CV", 0xFE, $far_out_num + 1); # txout_count
+$far_tx_data .= pack("Q<", $far_value[0]) . pack("C", length($upgrade_script)) . $upgrade_script;
+$far_tx_data .= (pack("Q<", 0) . pack("C", 0)) x ($far_out_num - 1); # no value, empty script
+$far_tx_data .= pack("Q<", $far_value[1]) . pack("C", length($upgrade_script)) . $upgrade_script;
+$far_tx_data .= pack("V", 0); # lock_time
+my $far_tx = Bitcoin::Transaction->deserialize(Bitcoin::Serialized->new($far_tx_data));
+my ($far_block, $far_confirm_block) = map { Bitcoin::Block->new(
+    version      => 1,
+    height       => $_->[0],
+    prev_hash    => $p2pkh_block->hash,
+    transactions => $_->[1],
+    time         => $time - COINBASE_CONFIRM_TIME - $_->[2],
+    bits         => 1234,
+    chainwork    => 11112222,
+    nonce        => 0,
+    scanned      => 1,
+) } [ COINBASE_CONFIRM_BLOCKS + 2, [ $far_tx ], 60 ], [ COINBASE_CONFIRM_BLOCKS * 2 + 2, [], 30 ];
+foreach my $blk ($far_block, $far_confirm_block) {
+    $blk->merkle_root = $blk->calculate_merkle_root;
+    $blk->hash = $blk->calculate_hash;
+    $blk->create;
+}
+is(upgrade_from_peer($far_block, 0, 0), 0, "Upgrade of the btc output 0 from a peer");
+is(upgrade_from_peer($far_block, $far_out_num, $far_out_num), 0, "Upgrade of the btc output 65536 of the same transaction from a peer");
+@stored = sort { $a->{btc_out_num} <=> $b->{btc_out_num} } QBitcoin::Coinbase->fetch(btc_tx_hash => $far_tx->hash);
+is(join(",", map { $_->{btc_out_num} } @stored), "0,$far_out_num", "Records of the btc outputs 0 and 65536");
+my @chosen = grep { $_->up && $_->up->btc_tx_hash eq $far_tx->hash } QBitcoin::Mempool->choose_for_block(0, $time, undef, 1);
+is(join(",", map { $_->up->btc_out_num } @chosen), "0,$far_out_num", "Both upgrades are chosen for a block");
 
 done_testing();
